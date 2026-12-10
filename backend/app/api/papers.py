@@ -1,0 +1,600 @@
+import asyncio
+import json
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from app.api.documents import save_section_version
+from app.core.auth import AuthUser, get_current_user
+from app.db.database import get_db
+from app.services.usage_limits import (
+    check_and_consume_generation_quota,
+    record_tokens_used,
+)
+from app.services.writing_refiner import auto_refine_section_text, needs_auto_refinement
+from app.schemas.models import (
+    PaperDraftResponse,
+    PaperOutlineCreateRequest,
+    PaperOutlineUpdateRequest,
+    PaperSectionResponse,
+    PaperSectionUpdateRequest,
+    PaperValidationResponse,
+    ReportGenerateRequest,
+)
+from app.services.paper_generator import (
+    build_paper_outline,
+    build_shared_research_context,
+    generate_single_paper_section,
+    identify_paper_missing_info,
+    load_paper_context,
+    summarize_section_deterministically,
+)
+from app.services.paper_validator import validate_paper_manuscript
+
+router = APIRouter(prefix="/papers", tags=["papers"])
+
+_ACTIVE_PAPER_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _fetch_paper_response(draft_id: str, user_id: str | None = None) -> PaperDraftResponse:
+    with get_db() as conn:
+        if user_id is not None:
+            draft = conn.execute(
+                "SELECT * FROM paper_drafts WHERE id = ? AND user_id = ?",
+                (draft_id, user_id),
+            ).fetchone()
+        else:
+            draft = conn.execute(
+                "SELECT * FROM paper_drafts WHERE id = ?", (draft_id,)
+            ).fetchone()
+        if not draft:
+            raise HTTPException(status_code=404, detail="Research paper draft not found.")
+        sec_rows = conn.execute(
+            "SELECT * FROM paper_sections WHERE draft_id = ? ORDER BY order_index ASC",
+            (draft_id,),
+        ).fetchall()
+
+    sections = [
+        PaperSectionResponse(
+            id=s["id"],
+            draft_id=s["draft_id"],
+            order_index=s["order_index"],
+            section_key=s["section_key"],
+            title=s["title"],
+            include_in_paper=bool(s["include_in_paper"]),
+            status=s["status"],
+            content_markdown=s["content_markdown"],
+            data_table_markdown=s["data_table_markdown"],
+            mermaid_chart=s["mermaid_chart"],
+            missing_flags=json.loads(s["missing_flags_json"]),
+            error_message=s["error_message"],
+            prompt_tokens=s["prompt_tokens"],
+            completion_tokens=s["completion_tokens"],
+            updated_at=s["updated_at"],
+        )
+        for s in sec_rows
+    ]
+
+    return PaperDraftResponse(
+        id=draft["id"],
+        project_id=draft["project_id"],
+        status=draft["status"],
+        venue_format=draft["venue_format"],
+        citation_style=draft["citation_style"],
+        research_questions=draft["research_questions"],
+        datasets=draft["datasets"],
+        experimental_methodology=draft["experimental_methodology"],
+        user_results=draft["user_results"],
+        keywords=draft["keywords"],
+        ai_disclosure=bool(draft["ai_disclosure"]),
+        missing_info=json.loads(draft["missing_info_json"]),
+        total_prompt_tokens=draft["total_prompt_tokens"],
+        total_completion_tokens=draft["total_completion_tokens"],
+        cancel_requested=bool(draft["cancel_requested"]),
+        sections=sections,
+        created_at=draft["created_at"],
+        updated_at=draft["updated_at"],
+    )
+
+
+def _recompute_paper_totals(draft_id: str) -> None:
+    with get_db() as conn:
+        sums = conn.execute(
+            "SELECT COALESCE(SUM(prompt_tokens), 0) AS pt, COALESCE(SUM(completion_tokens), 0) AS ct FROM paper_sections WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+        conn.execute(
+            "UPDATE paper_drafts SET total_prompt_tokens = ?, total_completion_tokens = ?, updated_at = ? WHERE id = ?",
+            (sums["pt"], sums["ct"], _now_iso(), draft_id),
+        )
+
+
+async def _run_paper_loop(
+    draft_id: str,
+    user_id: str,
+    provider: str | None,
+    only_failed: bool = False,
+) -> None:
+    try:
+        draft_data = _fetch_paper_response(draft_id)
+        ctx = load_paper_context(draft_data.project_id)
+        shared_ctx = build_shared_research_context(
+            ctx=ctx,
+            citation_style=draft_data.citation_style,
+            research_questions=draft_data.research_questions,
+            datasets=draft_data.datasets,
+            experimental_methodology=draft_data.experimental_methodology,
+            user_results=draft_data.user_results,
+            keywords=draft_data.keywords,
+        )
+        prior_summaries: list[str] = []
+        any_failed = False
+        cancelled = False
+
+        for sec in draft_data.sections:
+            if not sec.include_in_paper:
+                continue
+            if only_failed and sec.status != "failed":
+                if sec.status == "completed" and sec.content_markdown.strip():
+                    s_txt = summarize_section_deterministically(sec.title, sec.content_markdown)
+                    if s_txt:
+                        prior_summaries.append(s_txt)
+                continue
+
+            with get_db() as conn:
+                flag = conn.execute(
+                    "SELECT cancel_requested FROM paper_drafts WHERE id = ?", (draft_id,)
+                ).fetchone()
+                if flag and flag["cancel_requested"]:
+                    cancelled = True
+                    conn.execute(
+                        "UPDATE paper_sections SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('pending', 'generating')",
+                        (_now_iso(), sec.id),
+                    )
+                    continue
+                conn.execute(
+                    "UPDATE paper_sections SET status = 'generating', error_message = '', updated_at = ? WHERE id = ?",
+                    (_now_iso(), sec.id),
+                )
+
+            result = await generate_single_paper_section(
+                section=sec.model_dump(),
+                ctx=ctx,
+                venue_format=draft_data.venue_format,
+                citation_style=draft_data.citation_style,
+                research_questions=draft_data.research_questions,
+                datasets=draft_data.datasets,
+                experimental_methodology=draft_data.experimental_methodology,
+                user_results=draft_data.user_results,
+                keywords=draft_data.keywords,
+                provider=provider,
+                shared_ctx=shared_ctx,
+                prior_summaries=prior_summaries,
+            )
+
+            if result["status"] == "failed":
+                any_failed = True
+            else:
+                if int(result.get("prompt_tokens", 0)) > 0 and result["content_markdown"].strip():
+                    should_ref, reasons = needs_auto_refinement(result["content_markdown"])
+                    if should_ref:
+                        try:
+                            polished, r_pt, r_ct = await auto_refine_section_text(
+                                section_title=sec.title,
+                                content_markdown=result["content_markdown"],
+                                provider=provider,
+                                reasons=reasons,
+                            )
+                            result["content_markdown"] = polished
+                            result["prompt_tokens"] = int(result["prompt_tokens"]) + r_pt
+                            result["completion_tokens"] = int(result["completion_tokens"]) + r_ct
+                        except Exception:
+                            pass
+                if result["content_markdown"].strip():
+                    s_txt = summarize_section_deterministically(
+                        sec.title, result["content_markdown"]
+                    )
+                    if s_txt:
+                        prior_summaries.append(s_txt)
+                record_tokens_used(
+                    user_id,
+                    int(result["prompt_tokens"]) + int(result["completion_tokens"]),
+                )
+
+            with get_db() as conn:
+                conn.execute(
+                    """
+                    UPDATE paper_sections
+                    SET status = ?, content_markdown = ?, data_table_markdown = ?,
+                        mermaid_chart = ?, missing_flags_json = ?, error_message = ?,
+                        prompt_tokens = ?, completion_tokens = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        result["status"],
+                        result["content_markdown"],
+                        result["data_table_markdown"],
+                        result["mermaid_chart"],
+                        json.dumps(result["missing_flags"]),
+                        result["error_message"],
+                        result["prompt_tokens"],
+                        result["completion_tokens"],
+                        _now_iso(),
+                        sec.id,
+                    ),
+                )
+            _recompute_paper_totals(draft_id)
+
+        final_status = (
+            "cancelled" if cancelled else "partial_failure" if any_failed else "completed"
+        )
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE paper_drafts SET status = ?, cancel_requested = 0, updated_at = ? WHERE id = ?",
+                (final_status, _now_iso(), draft_id),
+            )
+    finally:
+        _ACTIVE_PAPER_TASKS.pop(draft_id, None)
+
+
+@router.get("/by-project/{project_id}", response_model=PaperDraftResponse | None)
+def get_latest_paper_for_project(
+    project_id: str,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperDraftResponse | None:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id FROM paper_drafts WHERE project_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 1",
+            (project_id, user.id),
+        ).fetchone()
+    if not row:
+        return None
+    return _fetch_paper_response(row["id"], user.id)
+
+
+@router.post(
+    "/outline",
+    response_model=PaperDraftResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_paper_outline(
+    payload: PaperOutlineCreateRequest,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperDraftResponse:
+    try:
+        ctx = load_paper_context(payload.project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if ctx.project.get("user_id") != user.id:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    if ctx.project.get("workspace_type") != "research_paper":
+        raise HTTPException(
+            status_code=400,
+            detail="Research paper generation is only supported for Research Paper projects.",
+        )
+
+    missing = identify_paper_missing_info(
+        ctx, payload.research_questions, payload.datasets, payload.user_results
+    )
+    sections = build_paper_outline(payload.ai_disclosure)
+    draft_id = f"pdr_{uuid4().hex[:12]}"
+    now = _now_iso()
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO paper_drafts (
+                id, user_id, project_id, status, venue_format, citation_style,
+                research_questions, datasets, experimental_methodology, user_results,
+                keywords, ai_disclosure, missing_info_json, created_at, updated_at
+            ) VALUES (?, ?, ?, 'outline_ready', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                draft_id,
+                user.id,
+                payload.project_id,
+                payload.venue_format,
+                payload.citation_style,
+                payload.research_questions,
+                payload.datasets,
+                payload.experimental_methodology,
+                payload.user_results,
+                payload.keywords,
+                1 if payload.ai_disclosure else 0,
+                json.dumps(missing),
+                now,
+                now,
+            ),
+        )
+        for idx, item in enumerate(sections):
+            sec_id = f"psc_{uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO paper_sections (
+                    id, draft_id, order_index, section_key, title,
+                    include_in_paper, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    sec_id,
+                    draft_id,
+                    idx,
+                    item["section_key"],
+                    item["title"],
+                    1 if item["include_in_paper"] else 0,
+                    now,
+                ),
+            )
+
+    return _fetch_paper_response(draft_id, user.id)
+
+
+@router.patch("/{draft_id}/outline", response_model=PaperDraftResponse)
+def update_paper_outline(
+    draft_id: str,
+    payload: PaperOutlineUpdateRequest,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperDraftResponse:
+    with get_db() as conn:
+        existing = conn.execute(
+            "SELECT id FROM paper_drafts WHERE id = ? AND user_id = ?",
+            (draft_id, user.id),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Research paper draft not found.")
+
+        now = _now_iso()
+        updates: dict[str, object] = {"updated_at": now}
+        for field in (
+            "venue_format",
+            "citation_style",
+            "research_questions",
+            "datasets",
+            "experimental_methodology",
+            "user_results",
+            "keywords",
+        ):
+            val = getattr(payload, field)
+            if val is not None:
+                updates[field] = val
+        if payload.ai_disclosure is not None:
+            updates["ai_disclosure"] = 1 if payload.ai_disclosure else 0
+
+        set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+        conn.execute(
+            f"UPDATE paper_drafts SET {set_clause} WHERE id = ?",
+            list(updates.values()) + [draft_id],
+        )
+
+        old_rows = conn.execute(
+            "SELECT * FROM paper_sections WHERE draft_id = ?", (draft_id,)
+        ).fetchall()
+        old_by_id = {r["id"]: dict(r) for r in old_rows}
+
+        conn.execute("DELETE FROM paper_sections WHERE draft_id = ?", (draft_id,))
+        for idx, sec in enumerate(payload.sections):
+            old = old_by_id.get(sec.id) if sec.id else None
+            sec_id = old["id"] if old else f"psc_{uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO paper_sections (
+                    id, draft_id, order_index, section_key, title, include_in_paper,
+                    status, content_markdown, data_table_markdown, mermaid_chart,
+                    missing_flags_json, error_message, prompt_tokens, completion_tokens,
+                    updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sec_id,
+                    draft_id,
+                    idx,
+                    sec.section_key,
+                    sec.title.strip(),
+                    1 if sec.include_in_paper else 0,
+                    old["status"] if old else "pending",
+                    old["content_markdown"] if old else "",
+                    old["data_table_markdown"] if old else "",
+                    old["mermaid_chart"] if old else "",
+                    old["missing_flags_json"] if old else "[]",
+                    old["error_message"] if old else "",
+                    old["prompt_tokens"] if old else 0,
+                    old["completion_tokens"] if old else 0,
+                    now,
+                ),
+            )
+
+    return _fetch_paper_response(draft_id, user.id)
+
+
+@router.get("/{draft_id}", response_model=PaperDraftResponse)
+def get_paper_draft(
+    draft_id: str,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperDraftResponse:
+    return _fetch_paper_response(draft_id, user.id)
+
+
+@router.post("/{draft_id}/generate", response_model=PaperDraftResponse)
+async def start_paper_generation(
+    draft_id: str,
+    payload: ReportGenerateRequest | None = None,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperDraftResponse:
+    _fetch_paper_response(draft_id, user.id)
+    if draft_id in _ACTIVE_PAPER_TASKS and not _ACTIVE_PAPER_TASKS[draft_id].done():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Generation is already in progress for this draft.",
+        )
+    check_and_consume_generation_quota(user.id)
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE paper_drafts SET status = 'generating', cancel_requested = 0, updated_at = ? WHERE id = ? AND user_id = ?",
+            (_now_iso(), draft_id, user.id),
+        )
+        conn.execute(
+            "UPDATE paper_sections SET status = 'pending', error_message = '' WHERE draft_id = ? AND include_in_paper = 1",
+            (draft_id,),
+        )
+
+    provider = payload.provider if payload else None
+    task = asyncio.create_task(
+        _run_paper_loop(draft_id, user_id=user.id, provider=provider, only_failed=False)
+    )
+    _ACTIVE_PAPER_TASKS[draft_id] = task
+    return _fetch_paper_response(draft_id, user.id)
+
+
+@router.post("/{draft_id}/cancel", response_model=PaperDraftResponse)
+def cancel_paper_generation(
+    draft_id: str,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperDraftResponse:
+    _fetch_paper_response(draft_id, user.id)
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE paper_drafts SET cancel_requested = 1, updated_at = ? WHERE id = ? AND user_id = ?",
+            (_now_iso(), draft_id, user.id),
+        )
+    return _fetch_paper_response(draft_id, user.id)
+
+
+@router.post("/{draft_id}/retry-failed", response_model=PaperDraftResponse)
+async def retry_failed_paper_sections(
+    draft_id: str,
+    payload: ReportGenerateRequest | None = None,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperDraftResponse:
+    _fetch_paper_response(draft_id, user.id)
+    if draft_id in _ACTIVE_PAPER_TASKS and not _ACTIVE_PAPER_TASKS[draft_id].done():
+        raise HTTPException(status_code=409, detail="Generation is already in progress.")
+    check_and_consume_generation_quota(user.id)
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE paper_drafts SET status = 'generating', cancel_requested = 0, updated_at = ? WHERE id = ? AND user_id = ?",
+            (_now_iso(), draft_id, user.id),
+        )
+
+    provider = payload.provider if payload else None
+    task = asyncio.create_task(
+        _run_paper_loop(draft_id, user_id=user.id, provider=provider, only_failed=True)
+    )
+    _ACTIVE_PAPER_TASKS[draft_id] = task
+    return _fetch_paper_response(draft_id, user.id)
+
+
+@router.post(
+    "/{draft_id}/sections/{section_id}/regenerate",
+    response_model=PaperDraftResponse,
+)
+async def regenerate_paper_section(
+    draft_id: str,
+    section_id: str,
+    payload: ReportGenerateRequest | None = None,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperDraftResponse:
+    draft = _fetch_paper_response(draft_id, user.id)
+    check_and_consume_generation_quota(user.id)
+    ctx = load_paper_context(draft.project_id)
+    target = next((s for s in draft.sections if s.id == section_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="Section not found in draft.")
+    if target.content_markdown.strip():
+        save_section_version(
+            "research_paper", draft_id, section_id, target.content_markdown, "Before regenerate"
+        )
+
+    provider = payload.provider if payload else None
+    result = await generate_single_paper_section(
+        section=target.model_dump(),
+        ctx=ctx,
+        venue_format=draft.venue_format,
+        citation_style=draft.citation_style,
+        research_questions=draft.research_questions,
+        datasets=draft.datasets,
+        experimental_methodology=draft.experimental_methodology,
+        user_results=draft.user_results,
+        keywords=draft.keywords,
+        provider=provider,
+    )
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE paper_sections
+            SET status = ?, content_markdown = ?, data_table_markdown = ?,
+                mermaid_chart = ?, missing_flags_json = ?, error_message = ?,
+                prompt_tokens = ?, completion_tokens = ?, updated_at = ?
+            WHERE id = ? AND draft_id = ?
+            """,
+            (
+                result["status"],
+                result["content_markdown"],
+                result["data_table_markdown"],
+                result["mermaid_chart"],
+                json.dumps(result["missing_flags"]),
+                result["error_message"],
+                result["prompt_tokens"],
+                result["completion_tokens"],
+                _now_iso(),
+                section_id,
+                draft_id,
+            ),
+        )
+    _recompute_paper_totals(draft_id)
+    record_tokens_used(
+        user.id,
+        int(result["prompt_tokens"]) + int(result["completion_tokens"]),
+    )
+    return _fetch_paper_response(draft_id, user.id)
+
+
+@router.patch("/{draft_id}/sections/{section_id}", response_model=PaperDraftResponse)
+def update_paper_section_content(
+    draft_id: str,
+    section_id: str,
+    payload: PaperSectionUpdateRequest,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperDraftResponse:
+    _fetch_paper_response(draft_id, user.id)
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT content_markdown FROM paper_sections WHERE id = ? AND draft_id = ?",
+            (section_id, draft_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Section not found.")
+        old_md = row["content_markdown"]
+        conn.execute(
+            "UPDATE paper_sections SET content_markdown = ?, updated_at = ? WHERE id = ?",
+            (payload.content_markdown, _now_iso(), section_id),
+        )
+    if old_md.strip() and old_md != payload.content_markdown:
+        save_section_version(
+            "research_paper", draft_id, section_id, old_md, "Autosave / edit"
+        )
+    return _fetch_paper_response(draft_id)
+
+
+@router.post("/{draft_id}/validate", response_model=PaperValidationResponse)
+async def validate_paper_endpoint(
+    draft_id: str,
+    llm_review: bool = False,
+    provider: str | None = None,
+    user: AuthUser = Depends(get_current_user),
+) -> PaperValidationResponse:
+    draft = _fetch_paper_response(draft_id, user.id)
+    if llm_review:
+        check_and_consume_generation_quota(user.id)
+    return await validate_paper_manuscript(
+        draft, llm_review=llm_review, provider=provider
+    )

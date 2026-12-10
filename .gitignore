@@ -1,0 +1,54 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+.pnp
+.pnp.*
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Next.js build & cache
+frontend/.next/
+frontend/out/
+frontend/build/
+.next/
+out/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+frontend/.env
+frontend/.env.local
+backend/.env
+
+# Testing & coverage
+coverage/
+.pytest_cache/
+.coverage
+
+# Local database & uploaded user files (must stay outside Git)
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Prototype archives and local recovery backups
+*.zip
+.recovery/
+frontend_recovery/

@@ -1,0 +1,592 @@
+import asyncio
+import json
+from datetime import datetime, timezone
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from app.api.documents import save_section_version
+from app.core.auth import AuthUser, get_current_user
+from app.db.database import get_db
+from app.services.usage_limits import (
+    check_and_consume_generation_quota,
+    record_tokens_used,
+)
+from app.services.writing_refiner import auto_refine_section_text, needs_auto_refinement
+from app.schemas.models import (
+    PlacedScreenshot,
+    ReportChapterResponse,
+    ReportChapterUpdateRequest,
+    ReportDraftResponse,
+    ReportGenerateRequest,
+    ReportOutlineCreateRequest,
+    ReportOutlineUpdateRequest,
+)
+from app.services.llm_service import get_ai_status
+from app.services.report_generator import (
+    build_initial_outline,
+    generate_single_chapter,
+    identify_missing_information,
+    load_project_context,
+)
+
+router = APIRouter(tags=["reports"])
+
+# Track active background generation tasks per draft_id
+_ACTIVE_TASKS: dict[str, asyncio.Task] = {}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _fetch_draft_response(draft_id: str, user_id: str | None = None) -> ReportDraftResponse:
+    with get_db() as conn:
+        if user_id is not None:
+            draft = conn.execute(
+                "SELECT * FROM report_drafts WHERE id = ? AND user_id = ?",
+                (draft_id, user_id),
+            ).fetchone()
+        else:
+            draft = conn.execute(
+                "SELECT * FROM report_drafts WHERE id = ?", (draft_id,)
+            ).fetchone()
+        if not draft:
+            raise HTTPException(status_code=404, detail="Report draft not found.")
+        ch_rows = conn.execute(
+            "SELECT * FROM report_chapters WHERE draft_id = ? ORDER BY order_index ASC",
+            (draft_id,),
+        ).fetchall()
+
+    chapters = [
+        ReportChapterResponse(
+            id=c["id"],
+            draft_id=c["draft_id"],
+            order_index=c["order_index"],
+            section_key=c["section_key"],
+            title=c["title"],
+            include_in_report=bool(c["include_in_report"]),
+            status=c["status"],
+            content_markdown=c["content_markdown"],
+            mermaid_diagram=c["mermaid_diagram"],
+            placed_screenshots=[
+                PlacedScreenshot.model_validate(item)
+                for item in json.loads(c["placed_screenshots_json"])
+            ],
+            missing_flags=json.loads(c["missing_flags_json"]),
+            error_message=c["error_message"],
+            prompt_tokens=c["prompt_tokens"],
+            completion_tokens=c["completion_tokens"],
+            updated_at=c["updated_at"],
+        )
+        for c in ch_rows
+    ]
+
+    return ReportDraftResponse(
+        id=draft["id"],
+        project_id=draft["project_id"],
+        status=draft["status"],
+        tone=draft["tone"],
+        target_pages=draft["target_pages"],
+        content_length=draft["content_length"],
+        writing_sample=draft["writing_sample"],
+        missing_info=json.loads(draft["missing_info_json"]),
+        total_prompt_tokens=draft["total_prompt_tokens"],
+        total_completion_tokens=draft["total_completion_tokens"],
+        cancel_requested=bool(draft["cancel_requested"]),
+        chapters=chapters,
+        created_at=draft["created_at"],
+        updated_at=draft["updated_at"],
+    )
+
+
+def _recompute_draft_totals(draft_id: str) -> None:
+    with get_db() as conn:
+        sums = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(prompt_tokens), 0) AS pt,
+                COALESCE(SUM(completion_tokens), 0) AS ct
+            FROM report_chapters WHERE draft_id = ?
+            """,
+            (draft_id,),
+        ).fetchone()
+        conn.execute(
+            """
+            UPDATE report_drafts
+            SET total_prompt_tokens = ?, total_completion_tokens = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (sums["pt"], sums["ct"], _now_iso(), draft_id),
+        )
+
+
+async def _run_chapter_loop(
+    draft_id: str,
+    user_id: str,
+    provider: str | None,
+    only_failed: bool = False,
+) -> None:
+    try:
+        draft_data = _fetch_draft_response(draft_id)
+        ctx = load_project_context(draft_data.project_id)
+        all_ch_dicts = [c.model_dump() for c in draft_data.chapters]
+
+        any_failed = False
+        cancelled = False
+
+        included_num = 0
+        for ch in draft_data.chapters:
+            if not ch.include_in_report:
+                continue
+            included_num += 1
+
+            if only_failed and ch.status != "failed":
+                continue
+
+            # Check cancellation flag before each chapter
+            with get_db() as conn:
+                flag_row = conn.execute(
+                    "SELECT cancel_requested FROM report_drafts WHERE id = ?",
+                    (draft_id,),
+                ).fetchone()
+                if flag_row and flag_row["cancel_requested"]:
+                    cancelled = True
+                    conn.execute(
+                        "UPDATE report_chapters SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('pending', 'generating')",
+                        (_now_iso(), ch.id),
+                    )
+                    continue
+
+                conn.execute(
+                    "UPDATE report_chapters SET status = 'generating', error_message = '', updated_at = ? WHERE id = ?",
+                    (_now_iso(), ch.id),
+                )
+
+            result = await generate_single_chapter(
+                chapter=ch.model_dump(),
+                chapter_num=included_num,
+                ctx=ctx,
+                all_chapters=all_ch_dicts,
+                tone=draft_data.tone,
+                target_pages=draft_data.target_pages,
+                content_length=draft_data.content_length,
+                writing_sample=draft_data.writing_sample,
+                provider=provider,
+            )
+
+            if result["status"] == "failed":
+                any_failed = True
+            else:
+                if int(result.get("prompt_tokens", 0)) > 0 and result["content_markdown"].strip():
+                    should_ref, reasons = needs_auto_refinement(
+                        result["content_markdown"], draft_data.writing_sample
+                    )
+                    if should_ref:
+                        try:
+                            polished, r_pt, r_ct = await auto_refine_section_text(
+                                section_title=ch.title,
+                                content_markdown=result["content_markdown"],
+                                writing_sample=draft_data.writing_sample,
+                                provider=provider,
+                                reasons=reasons,
+                            )
+                            result["content_markdown"] = polished
+                            result["prompt_tokens"] = int(result["prompt_tokens"]) + r_pt
+                            result["completion_tokens"] = int(result["completion_tokens"]) + r_ct
+                        except Exception:
+                            pass
+                record_tokens_used(
+                    user_id,
+                    int(result["prompt_tokens"]) + int(result["completion_tokens"]),
+                )
+
+            with get_db() as conn:
+                conn.execute(
+                    """
+                    UPDATE report_chapters
+                    SET status = ?, content_markdown = ?, mermaid_diagram = ?,
+                        placed_screenshots_json = ?, missing_flags_json = ?,
+                        error_message = ?, prompt_tokens = ?, completion_tokens = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        result["status"],
+                        result["content_markdown"],
+                        result["mermaid_diagram"],
+                        json.dumps(result["placed_screenshots"]),
+                        json.dumps(result["missing_flags"]),
+                        result["error_message"],
+                        result["prompt_tokens"],
+                        result["completion_tokens"],
+                        _now_iso(),
+                        ch.id,
+                    ),
+                )
+            _recompute_draft_totals(draft_id)
+
+        final_status = (
+            "cancelled"
+            if cancelled
+            else "partial_failure"
+            if any_failed
+            else "completed"
+        )
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE report_drafts SET status = ?, cancel_requested = 0, updated_at = ? WHERE id = ?",
+                (final_status, _now_iso(), draft_id),
+            )
+    finally:
+        _ACTIVE_TASKS.pop(draft_id, None)
+
+
+@router.get("/ai/status")
+def ai_provider_status() -> dict[str, object]:
+    """Return server-side AI provider readiness (never exposes API keys)."""
+    return get_ai_status()
+
+
+@router.get("/reports/by-project/{project_id}", response_model=ReportDraftResponse | None)
+def get_latest_report_for_project(
+    project_id: str,
+    user: AuthUser = Depends(get_current_user),
+) -> ReportDraftResponse | None:
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT id FROM report_drafts WHERE project_id = ? AND user_id = ? ORDER BY created_at DESC LIMIT 1",
+            (project_id, user.id),
+        ).fetchone()
+    if not row:
+        return None
+    return _fetch_draft_response(row["id"], user.id)
+
+
+@router.post(
+    "/reports/outline",
+    response_model=ReportDraftResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_report_outline(
+    payload: ReportOutlineCreateRequest,
+    user: AuthUser = Depends(get_current_user),
+) -> ReportDraftResponse:
+    try:
+        ctx = load_project_context(payload.project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if ctx.project.get("user_id") != user.id:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    if ctx.project.get("workspace_type") != "project_report":
+        raise HTTPException(
+            status_code=400,
+            detail="Report generation is only supported for Project Report projects.",
+        )
+
+    missing_info = identify_missing_information(ctx)
+    outline_items = build_initial_outline(ctx)
+
+    draft_id = f"drf_{uuid4().hex[:12]}"
+    now = _now_iso()
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO report_drafts (
+                id, user_id, project_id, status, tone, target_pages, content_length,
+                writing_sample, missing_info_json, created_at, updated_at
+            ) VALUES (?, ?, ?, 'outline_ready', ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                draft_id,
+                user.id,
+                payload.project_id,
+                payload.tone,
+                payload.target_pages,
+                payload.content_length,
+                payload.writing_sample,
+                json.dumps(missing_info),
+                now,
+                now,
+            ),
+        )
+        for idx, item in enumerate(outline_items):
+            ch_id = f"chp_{uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO report_chapters (
+                    id, draft_id, order_index, section_key, title,
+                    include_in_report, status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (
+                    ch_id,
+                    draft_id,
+                    idx,
+                    item["section_key"],
+                    item["title"],
+                    1 if item["include_in_report"] else 0,
+                    now,
+                ),
+            )
+
+    return _fetch_draft_response(draft_id, user.id)
+
+
+@router.patch("/reports/{draft_id}/outline", response_model=ReportDraftResponse)
+def update_report_outline(
+    draft_id: str,
+    payload: ReportOutlineUpdateRequest,
+    user: AuthUser = Depends(get_current_user),
+) -> ReportDraftResponse:
+    with get_db() as conn:
+        existing = conn.execute(
+            "SELECT id FROM report_drafts WHERE id = ? AND user_id = ?",
+            (draft_id, user.id),
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Report draft not found.")
+
+        now = _now_iso()
+        updates: dict[str, object] = {"updated_at": now}
+        if payload.tone is not None:
+            updates["tone"] = payload.tone
+        if payload.target_pages is not None:
+            updates["target_pages"] = payload.target_pages
+        if payload.content_length is not None:
+            updates["content_length"] = payload.content_length
+        if payload.writing_sample is not None:
+            updates["writing_sample"] = payload.writing_sample
+
+        set_clause = ", ".join(f"{k} = ?" for k in updates.keys())
+        conn.execute(
+            f"UPDATE report_drafts SET {set_clause} WHERE id = ?",
+            list(updates.values()) + [draft_id],
+        )
+
+        # Preserve existing generated content for retained chapter IDs
+        old_rows = conn.execute(
+            "SELECT * FROM report_chapters WHERE draft_id = ?", (draft_id,)
+        ).fetchall()
+        old_by_id = {r["id"]: dict(r) for r in old_rows}
+
+        conn.execute("DELETE FROM report_chapters WHERE draft_id = ?", (draft_id,))
+        for idx, ch in enumerate(payload.chapters):
+            old = old_by_id.get(ch.id) if ch.id else None
+            ch_id = old["id"] if old else f"chp_{uuid4().hex[:12]}"
+            conn.execute(
+                """
+                INSERT INTO report_chapters (
+                    id, draft_id, order_index, section_key, title, include_in_report,
+                    status, content_markdown, mermaid_diagram, placed_screenshots_json,
+                    missing_flags_json, error_message, prompt_tokens, completion_tokens,
+                    updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ch_id,
+                    draft_id,
+                    idx,
+                    ch.section_key,
+                    ch.title.strip(),
+                    1 if ch.include_in_report else 0,
+                    old["status"] if old else "pending",
+                    old["content_markdown"] if old else "",
+                    old["mermaid_diagram"] if old else "",
+                    old["placed_screenshots_json"] if old else "[]",
+                    old["missing_flags_json"] if old else "[]",
+                    old["error_message"] if old else "",
+                    old["prompt_tokens"] if old else 0,
+                    old["completion_tokens"] if old else 0,
+                    now,
+                ),
+            )
+
+    return _fetch_draft_response(draft_id, user.id)
+
+
+@router.get("/reports/{draft_id}", response_model=ReportDraftResponse)
+def get_report_draft(
+    draft_id: str,
+    user: AuthUser = Depends(get_current_user),
+) -> ReportDraftResponse:
+    return _fetch_draft_response(draft_id, user.id)
+
+
+@router.post("/reports/{draft_id}/generate", response_model=ReportDraftResponse)
+async def start_report_generation(
+    draft_id: str,
+    payload: ReportGenerateRequest | None = None,
+    user: AuthUser = Depends(get_current_user),
+) -> ReportDraftResponse:
+    _fetch_draft_response(draft_id, user.id)
+    if draft_id in _ACTIVE_TASKS and not _ACTIVE_TASKS[draft_id].done():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Generation is already in progress for this draft.",
+        )
+    check_and_consume_generation_quota(user.id)
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE report_drafts SET status = 'generating', cancel_requested = 0, updated_at = ? WHERE id = ? AND user_id = ?",
+            (_now_iso(), draft_id, user.id),
+        )
+        conn.execute(
+            "UPDATE report_chapters SET status = 'pending', error_message = '' WHERE draft_id = ? AND include_in_report = 1",
+            (draft_id,),
+        )
+
+    provider = payload.provider if payload else None
+    task = asyncio.create_task(
+        _run_chapter_loop(draft_id, user_id=user.id, provider=provider, only_failed=False)
+    )
+    _ACTIVE_TASKS[draft_id] = task
+    return _fetch_draft_response(draft_id, user.id)
+
+
+@router.post("/reports/{draft_id}/cancel", response_model=ReportDraftResponse)
+def cancel_report_generation(
+    draft_id: str,
+    user: AuthUser = Depends(get_current_user),
+) -> ReportDraftResponse:
+    _fetch_draft_response(draft_id, user.id)
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE report_drafts SET cancel_requested = 1, updated_at = ? WHERE id = ? AND user_id = ?",
+            (_now_iso(), draft_id, user.id),
+        )
+    return _fetch_draft_response(draft_id, user.id)
+
+
+@router.post("/reports/{draft_id}/retry-failed", response_model=ReportDraftResponse)
+async def retry_failed_chapters(
+    draft_id: str,
+    payload: ReportGenerateRequest | None = None,
+    user: AuthUser = Depends(get_current_user),
+) -> ReportDraftResponse:
+    _fetch_draft_response(draft_id, user.id)
+    if draft_id in _ACTIVE_TASKS and not _ACTIVE_TASKS[draft_id].done():
+        raise HTTPException(status_code=409, detail="Generation is already in progress.")
+    check_and_consume_generation_quota(user.id)
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE report_drafts SET status = 'generating', cancel_requested = 0, updated_at = ? WHERE id = ? AND user_id = ?",
+            (_now_iso(), draft_id, user.id),
+        )
+
+    provider = payload.provider if payload else None
+    task = asyncio.create_task(
+        _run_chapter_loop(draft_id, user_id=user.id, provider=provider, only_failed=True)
+    )
+    _ACTIVE_TASKS[draft_id] = task
+    return _fetch_draft_response(draft_id, user.id)
+
+
+@router.post(
+    "/reports/{draft_id}/chapters/{chapter_id}/regenerate",
+    response_model=ReportDraftResponse,
+)
+async def regenerate_single_chapter(
+    draft_id: str,
+    chapter_id: str,
+    payload: ReportGenerateRequest | None = None,
+    user: AuthUser = Depends(get_current_user),
+) -> ReportDraftResponse:
+    draft = _fetch_draft_response(draft_id, user.id)
+    check_and_consume_generation_quota(user.id)
+    ctx = load_project_context(draft.project_id)
+    all_ch_dicts = [c.model_dump() for c in draft.chapters]
+
+    target = None
+    chapter_num = 0
+    for ch in draft.chapters:
+        if ch.include_in_report:
+            chapter_num += 1
+        if ch.id == chapter_id:
+            target = ch
+            break
+    if not target:
+        raise HTTPException(status_code=404, detail="Chapter not found in draft.")
+    if target.content_markdown.strip():
+        save_section_version(
+            "project_report", draft_id, chapter_id, target.content_markdown, "Before regenerate"
+        )
+
+    provider = payload.provider if payload else None
+    result = await generate_single_chapter(
+        chapter=target.model_dump(),
+        chapter_num=max(1, chapter_num),
+        ctx=ctx,
+        all_chapters=all_ch_dicts,
+        tone=draft.tone,
+        target_pages=draft.target_pages,
+        content_length=draft.content_length,
+        writing_sample=draft.writing_sample,
+        provider=provider,
+    )
+
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE report_chapters
+            SET status = ?, content_markdown = ?, mermaid_diagram = ?,
+                placed_screenshots_json = ?, missing_flags_json = ?,
+                error_message = ?, prompt_tokens = ?, completion_tokens = ?,
+                updated_at = ?
+            WHERE id = ? AND draft_id = ?
+            """,
+            (
+                result["status"],
+                result["content_markdown"],
+                result["mermaid_diagram"],
+                json.dumps(result["placed_screenshots"]),
+                json.dumps(result["missing_flags"]),
+                result["error_message"],
+                result["prompt_tokens"],
+                result["completion_tokens"],
+                _now_iso(),
+                chapter_id,
+                draft_id,
+            ),
+        )
+    _recompute_draft_totals(draft_id)
+    record_tokens_used(
+        user.id,
+        int(result["prompt_tokens"]) + int(result["completion_tokens"]),
+    )
+    return _fetch_draft_response(draft_id, user.id)
+
+
+@router.patch(
+    "/reports/{draft_id}/chapters/{chapter_id}",
+    response_model=ReportDraftResponse,
+)
+def update_chapter_content(
+    draft_id: str,
+    chapter_id: str,
+    payload: ReportChapterUpdateRequest,
+    user: AuthUser = Depends(get_current_user),
+) -> ReportDraftResponse:
+    _fetch_draft_response(draft_id, user.id)
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT content_markdown FROM report_chapters WHERE id = ? AND draft_id = ?",
+            (chapter_id, draft_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Chapter not found.")
+        old_md = row["content_markdown"]
+        conn.execute(
+            "UPDATE report_chapters SET content_markdown = ?, updated_at = ? WHERE id = ?",
+            (payload.content_markdown, _now_iso(), chapter_id),
+        )
+    if old_md.strip() and old_md != payload.content_markdown:
+        save_section_version(
+            "project_report", draft_id, chapter_id, old_md, "Autosave / edit"
+        )
+    return _fetch_draft_response(draft_id)
