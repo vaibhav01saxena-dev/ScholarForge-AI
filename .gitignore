@@ -52,3 +52,5 @@ npm-debug.log*
 *.zip
 .recovery/
 frontend_recovery/
+.vercel/
+frontend/.vercel/

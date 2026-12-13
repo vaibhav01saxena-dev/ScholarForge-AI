@@ -268,6 +268,20 @@ def test_demo_passcode_session_in_production(prod_client: TestClient, monkeypatc
     tok = ok.json()["access_token"]
     assert prod_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok}"}).status_code == 200
 
+    # Rate limit check on /auth/demo-session (10 attempts/60s per IP)
+    from app.api.auth_usage import _DEMO_ATTEMPTS
+
+    _DEMO_ATTEMPTS.clear()
+    for _ in range(10):
+        assert (
+            prod_client.post("/api/v1/auth/demo-session", json={"passcode": "WRONG"}).status_code
+            == 403
+        )
+    assert (
+        prod_client.post("/api/v1/auth/demo-session", json={"passcode": "WRONG"}).status_code
+        == 429
+    )
+
 
 
 

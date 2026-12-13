@@ -1,7 +1,9 @@
+from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 import hmac
+import time
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 import jwt
 from pydantic import BaseModel, Field
 
@@ -42,9 +44,26 @@ def get_auth_config() -> dict[str, object]:
     }
 
 
+_DEMO_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
+_DEMO_WINDOW_S = 60.0
+_DEMO_MAX_ATTEMPTS = 10
+
+
 @router.post("/auth/demo-session")
-def create_demo_session(payload: DemoSessionRequest) -> dict[str, str]:
+def create_demo_session(payload: DemoSessionRequest, request: Request) -> dict[str, str]:
     """Issue a short-lived HS256 JWT when a valid DEMO_ACCESS_CODE is provided."""
+    client_ip = request.client.host if request.client else "unknown"
+    now_m = time.monotonic()
+    bucket = _DEMO_ATTEMPTS[client_ip]
+    while bucket and bucket[0] < now_m - _DEMO_WINDOW_S:
+        bucket.popleft()
+    if len(bucket) >= _DEMO_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many passcode attempts. Please wait a minute and try again.",
+        )
+    bucket.append(now_m)
+
     expected = settings.demo_access_code.strip()
     secret = settings.demo_jwt_secret.strip()
     if not expected or not secret:
