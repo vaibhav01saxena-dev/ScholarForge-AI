@@ -6,6 +6,19 @@ Manual writing is optional: users supply inputs and evidence, generate an editab
 
 ---
 
+## Live Demo (Free-Tier Portfolio Deployment)
+
+- **Frontend (Vercel Hobby)**: https://scholarforge-ai-puce.vercel.app
+- **Backend API (Render Free)**: https://scholarforge-api-obge.onrender.com
+
+> **Important Free-Tier & Demo Disclosures**:
+> - **Ephemeral Storage**: The Render Free web service uses an ephemeral container filesystem; uploaded PDFs, SQLite records, and generated drafts reset on redeploy or inactivity spin-down.
+> - **Cold Starts**: After ~15 minutes of inactivity, the Render backend spins down and takes ~30–60 seconds to wake on the first request.
+> - **Shared Demo Identity**: Reviewers signing in with the Demo Access Passcode share a single `demo-reviewer` identity (`4`-hour JWT session, per-IP passcode rate limiting). This deployment is for portfolio demonstration, not permanent or multi-user production hosting.
+> - **Resource Limits**: Runs on a single Render Free instance (`512 MB` RAM) with `200`-level health checks and bounded Playwright/export concurrency. Live AI generation requires `GEMINI_API_KEY` to be configured on the Render service.
+
+---
+
 ## Problem Statement & Motivation
 
 Academic project reports and research papers require strict structural formatting, grounded technical descriptions, verifiable citations, and visual architecture artifacts. Generic chat interfaces produce ungrounded prose, fabricate references, lose consistency across long chapters, and lack native multi-format academic export. ScholarForge separates deterministic engineering tasks (template parsing, repository AST/regex extraction, citation formatting, validation, diagram rasterization, and document export) from bounded LLM generation.
