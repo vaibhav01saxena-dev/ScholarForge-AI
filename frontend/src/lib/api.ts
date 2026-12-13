@@ -1117,6 +1117,29 @@ export function validateInviteCode(
   });
 }
 
+export interface AuthConfigResponse {
+  supabase_configured: boolean;
+  dev_bypass_active: boolean;
+  invite_only: boolean;
+  demo_access_enabled: boolean;
+}
+
+export function getAuthConfig(): Promise<AuthConfigResponse> {
+  return apiRequest<AuthConfigResponse>("/api/v1/auth/config");
+}
+
+export function createDemoSession(
+  passcode: string
+): Promise<{ access_token: string; token_type: string }> {
+  return apiRequest<{ access_token: string; token_type: string }>(
+    "/api/v1/auth/demo-session",
+    {
+      method: "POST",
+      body: JSON.stringify({ passcode }),
+    }
+  );
+}
+
 export interface ValidationIssue {
   severity: "error" | "warning" | "heuristic";
   category: string;

@@ -19,6 +19,29 @@ export function setCachedAccessToken(token: string | null): void {
   cachedAccessToken = token;
 }
 
+export function setDemoAccessToken(token: string | null): void {
+  cachedAccessToken = token;
+  if (typeof window !== "undefined") {
+    try {
+      if (token) {
+        window.sessionStorage.setItem("sf-demo-token", token);
+      } else {
+        window.sessionStorage.removeItem("sf-demo-token");
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function getCachedAccessToken(): string | null {
-  return cachedAccessToken;
+  if (cachedAccessToken) return cachedAccessToken;
+  if (typeof window !== "undefined") {
+    try {
+      return window.sessionStorage.getItem("sf-demo-token");
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }

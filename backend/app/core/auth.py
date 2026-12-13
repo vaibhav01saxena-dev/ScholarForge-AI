@@ -20,19 +20,21 @@ def _is_dev_bypass_allowed() -> bool:
 async def verify_supabase_token(token: str) -> AuthUser:
     """Verify a Supabase JWT via local secret (HS256) or Supabase Auth /user endpoint."""
     jwt_secret = settings.supabase_jwt_secret.strip()
+    demo_secret = settings.demo_jwt_secret.strip()
     supabase_url = settings.supabase_url.strip().rstrip("/")
-    if jwt_secret:
+    active_secret = jwt_secret or demo_secret
+    if active_secret:
         try:
             decode_kwargs: dict[str, object] = {
                 "algorithms": ["HS256"],
                 "audience": "authenticated",
                 "options": {"require": ["exp", "sub", "aud"]},
             }
-            if supabase_url:
+            if jwt_secret and supabase_url:
                 decode_kwargs["issuer"] = f"{supabase_url}/auth/v1"
             payload = jwt.decode(
                 token,
-                jwt_secret,
+                active_secret,
                 **decode_kwargs,
             )
             sub = str(payload.get("sub") or "").strip()

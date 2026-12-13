@@ -5,6 +5,8 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/auth-provider";
 import { Kicker } from "@/components/ui";
+import { createDemoSession, getAuthConfig, type AuthConfigResponse } from "@/lib/api";
+import { getCachedAccessToken, setDemoAccessToken } from "@/lib/supabase/client";
 
 export default function LoginPage() {
   const router = useRouter();
@@ -16,6 +18,31 @@ export default function LoginPage() {
   const [err, setErr] = React.useState<string | null>(null);
   const [msg, setMsg] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
+  const [authCfg, setAuthCfg] = React.useState<AuthConfigResponse | null>(null);
+  const [passcode, setPasscode] = React.useState("");
+  const [hasDemoTok, setHasDemoTok] = React.useState(() =>
+    Boolean(getCachedAccessToken())
+  );
+
+  React.useEffect(() => {
+    getAuthConfig().then(setAuthCfg).catch(() => {});
+  }, []);
+
+  const handleDemoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr(null);
+    setBusy(true);
+    try {
+      const res = await createDemoSession(passcode);
+      setDemoAccessToken(res.access_token);
+      setHasDemoTok(true);
+      router.push("/");
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : "Invalid demo passcode.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -52,13 +79,49 @@ export default function LoginPage() {
           </p>
         </div>
 
-        {!isSupabaseConfigured || user ? (
+        {!isSupabaseConfigured ? (
+          authCfg?.demo_access_enabled && !hasDemoTok ? (
+            <form onSubmit={handleDemoSubmit} className="space-y-3">
+              <p className="text-xs text-dim">
+                Enter the portfolio demo passcode to start an authenticated
+                session.
+              </p>
+              <input
+                className="input"
+                type="password"
+                required
+                placeholder="Demo access passcode"
+                value={passcode}
+                onChange={(e) => setPasscode(e.target.value)}
+              />
+              {err ? (
+                <p className="text-xs" style={{ color: "var(--warn)" }}>
+                  {err}
+                </p>
+              ) : null}
+              <button
+                type="submit"
+                disabled={busy}
+                className="btn btn-primary w-full"
+              >
+                {busy ? "Verifying…" : "Unlock Demo Session"}
+              </button>
+            </form>
+          ) : (
+            <div className="space-y-3">
+              <p className="text-xs text-dim">
+                {hasDemoTok
+                  ? "Authenticated demo session active."
+                  : "Local development mode is active."}
+              </p>
+              <Link href="/" className="btn btn-primary w-full">
+                Return to Studio
+              </Link>
+            </div>
+          )
+        ) : user ? (
           <div className="space-y-3">
-            <p className="text-xs text-dim">
-              {user
-                ? `Signed in as ${user.email}.`
-                : "Cloud authentication is not configured on this local instance."}
-            </p>
+            <p className="text-xs text-dim">Signed in as {user.email}.</p>
             <Link href="/" className="btn btn-primary w-full">
               Return to Studio
             </Link>

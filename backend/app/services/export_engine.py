@@ -497,7 +497,10 @@ async def _rasterize_svg_to_png(svg_markup: str) -> bytes:
     """Rasterize inline SVG to PNG via headless Chromium with external network blocked."""
     html_doc = f"<!doctype html><html><body style='margin:0;padding:8px;background:#fff'>{svg_markup}</body></html>"
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(headless=True)
+        browser = await pw.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
         page = await browser.new_page(
             viewport={"width": 1400, "height": 900},
             device_scale_factor=2,
@@ -1205,7 +1208,10 @@ async def build_pdf_bytes(bundle: ExportBundle) -> bytes:
 
     async def _render_pass(html_str: str) -> bytes:
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=True)
+            browser = await pw.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
             page = await browser.new_page()
             await page.route(
                 "**/*",

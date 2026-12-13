@@ -1,4 +1,8 @@
+from datetime import datetime, timedelta, timezone
+import hmac
+
 from fastapi import APIRouter, Depends, HTTPException, status
+import jwt
 from pydantic import BaseModel, Field
 
 from app.core.auth import AuthUser, get_current_user
@@ -16,6 +20,10 @@ class InviteCheckRequest(BaseModel):
     consume: bool = False
 
 
+class DemoSessionRequest(BaseModel):
+    passcode: str = Field(default="", max_length=128)
+
+
 @router.get("/auth/config")
 def get_auth_config() -> dict[str, object]:
     """Public auth readiness metadata (never exposes secrets)."""
@@ -28,7 +36,40 @@ def get_auth_config() -> dict[str, object]:
             settings.app_env.strip().lower() == "development" and settings.dev_auth_bypass
         ),
         "invite_only": settings.invite_only_signup,
+        "demo_access_enabled": bool(
+            settings.demo_access_code.strip() and settings.demo_jwt_secret.strip()
+        ),
     }
+
+
+@router.post("/auth/demo-session")
+def create_demo_session(payload: DemoSessionRequest) -> dict[str, str]:
+    """Issue a short-lived HS256 JWT when a valid DEMO_ACCESS_CODE is provided."""
+    expected = settings.demo_access_code.strip()
+    secret = settings.demo_jwt_secret.strip()
+    if not expected or not secret:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Demo passcode access is not enabled on this server.",
+        )
+    if not hmac.compare_digest(payload.passcode.strip(), expected):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid demo access passcode.",
+        )
+    now = datetime.now(timezone.utc)
+    token = jwt.encode(
+        {
+            "sub": "demo-reviewer",
+            "email": "demo@scholarforge.local",
+            "aud": "authenticated",
+            "iat": now,
+            "exp": now + timedelta(hours=4),
+        },
+        secret,
+        algorithm="HS256",
+    )
+    return {"access_token": token, "token_type": "bearer"}
 
 
 @router.get("/auth/me")

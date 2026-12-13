@@ -256,4 +256,18 @@ def test_strict_invite_allowlist_and_atomic_quota_concurrency(prod_client: TestC
     assert sum(1 for ok in outcomes if ok) == 2
 
 
+def test_demo_passcode_session_in_production(prod_client: TestClient, monkeypatch):
+    """Verify demo passcode endpoint issues valid Bearer JWT without enabling dev_auth_bypass."""
+    monkeypatch.setattr(settings, "supabase_jwt_secret", "")
+    monkeypatch.setattr(settings, "demo_access_code", "DEMO-PORTFOLIO-2026")
+    monkeypatch.setattr(settings, "demo_jwt_secret", "demo-signing-secret-at-least-32-bytes")
+
+    assert prod_client.post("/api/v1/auth/demo-session", json={"passcode": "WRONG"}).status_code == 403
+    ok = prod_client.post("/api/v1/auth/demo-session", json={"passcode": "DEMO-PORTFOLIO-2026"})
+    assert ok.status_code == 200
+    tok = ok.json()["access_token"]
+    assert prod_client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {tok}"}).status_code == 200
+
+
+
 

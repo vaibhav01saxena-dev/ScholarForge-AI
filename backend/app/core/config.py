@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     supabase_url: str = ""
     supabase_service_role_key: str = ""
     supabase_jwt_secret: str = ""
+    demo_access_code: str = ""
+    demo_jwt_secret: str = ""
 
     # Server-side AI configuration (never exposed to frontend)
     ai_provider: str = "gemini"  # gemini | openai
