@@ -52,7 +52,8 @@ _DEMO_MAX_ATTEMPTS = 10
 @router.post("/auth/demo-session")
 def create_demo_session(payload: DemoSessionRequest, request: Request) -> dict[str, str]:
     """Issue a short-lived HS256 JWT when a valid DEMO_ACCESS_CODE is provided."""
-    client_ip = request.client.host if request.client else "unknown"
+    xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    client_ip = xff or (request.client.host if request.client else "unknown")
     now_m = time.monotonic()
     bucket = _DEMO_ATTEMPTS[client_ip]
     while bucket and bucket[0] < now_m - _DEMO_WINDOW_S:

@@ -20,8 +20,20 @@ export default function LoginPage() {
   const [busy, setBusy] = React.useState(false);
   const [authCfg, setAuthCfg] = React.useState<AuthConfigResponse | null>(null);
   const [passcode, setPasscode] = React.useState("");
-  const [hasDemoTok, setHasDemoTok] = React.useState(() =>
-    Boolean(getCachedAccessToken())
+  const [demoTokVersion, setDemoTokVersion] = React.useState(0);
+  const hasDemoTok = React.useSyncExternalStore(
+    React.useCallback(
+      (cb: () => void) => {
+        window.addEventListener("storage", cb);
+        return () => window.removeEventListener("storage", cb);
+      },
+      [],
+    ),
+    () => {
+      void demoTokVersion;
+      return Boolean(getCachedAccessToken());
+    },
+    () => false,
   );
 
   React.useEffect(() => {
@@ -35,7 +47,7 @@ export default function LoginPage() {
     try {
       const res = await createDemoSession(passcode);
       setDemoAccessToken(res.access_token);
-      setHasDemoTok(true);
+      setDemoTokVersion((v) => v + 1);
       router.push("/");
     } catch (error) {
       setErr(error instanceof Error ? error.message : "Invalid demo passcode.");
