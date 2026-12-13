@@ -12,6 +12,7 @@ import React, {
   useContext,
   useEffect,
   useState,
+  useSyncExternalStore,
 } from "react";
 
 export type ThemePreference = "midnight" | "light" | "system";
@@ -33,30 +34,58 @@ const Ctx = createContext<AppState>({
   showToast: () => {},
 });
 
-export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setThemeState] = useState<ThemePreference>(() => {
-    if (typeof window === "undefined") return "midnight";
-    try {
-      const saved = localStorage.getItem("sf-theme") as ThemePreference | null;
-      if (saved === "midnight" || saved === "light" || saved === "system") {
-        return saved;
-      }
-    } catch {
-      // ignore
+const THEME_EVENT = "sf-theme-change";
+
+function subscribeTheme(cb: () => void): () => void {
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === "sf-theme") cb();
+  };
+  window.addEventListener("storage", onStorage);
+  window.addEventListener(THEME_EVENT, cb);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    window.removeEventListener(THEME_EVENT, cb);
+  };
+}
+
+function getThemeSnapshot(): ThemePreference {
+  try {
+    const saved = localStorage.getItem("sf-theme") as ThemePreference | null;
+    if (saved === "midnight" || saved === "light" || saved === "system") {
+      return saved;
     }
-    return "midnight";
-  });
+  } catch {
+    // ignore
+  }
+  return "midnight";
+}
 
-  const [systemDark, setSystemDark] = useState<boolean>(true);
+function getThemeServerSnapshot(): ThemePreference {
+  return "midnight";
+}
+
+function subscribeSystemDark(cb: () => void): () => void {
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  mq.addEventListener("change", cb);
+  return () => mq.removeEventListener("change", cb);
+}
+
+function getSystemDarkSnapshot(): boolean {
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+function getSystemDarkServerSnapshot(): boolean {
+  return true;
+}
+
+export function AppProvider({ children }: { children: React.ReactNode }) {
+  const theme = useSyncExternalStore(subscribeTheme, getThemeSnapshot, getThemeServerSnapshot);
+  const systemDark = useSyncExternalStore(
+    subscribeSystemDark,
+    getSystemDarkSnapshot,
+    getSystemDarkServerSnapshot,
+  );
   const [toast, setToast] = useState<string | null>(null);
-
-  useEffect(() => {
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const update = () => setSystemDark(mq.matches);
-    update();
-    mq.addEventListener("change", update);
-    return () => mq.removeEventListener("change", update);
-  }, []);
 
   const resolvedTheme: ResolvedTheme =
     theme === "system" ? (systemDark ? "midnight" : "light") : theme;
@@ -64,14 +93,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     document.documentElement.dataset.theme = resolvedTheme;
     document.documentElement.classList.toggle("dark", resolvedTheme === "midnight");
+  }, [resolvedTheme]);
+
+  const setTheme = useCallback((t: ThemePreference) => {
     try {
-      localStorage.setItem("sf-theme", theme);
+      localStorage.setItem("sf-theme", t);
+      window.dispatchEvent(new Event(THEME_EVENT));
     } catch {
       // ignore
     }
-  }, [theme, resolvedTheme]);
-
-  const setTheme = useCallback((t: ThemePreference) => setThemeState(t), []);
+  }, []);
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast(null), 2800);
