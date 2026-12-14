@@ -239,6 +239,12 @@ def init_db(db_path: Path | None = None) -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS demo_sessions (
+                user_id TEXT PRIMARY KEY,
+                resume_hash TEXT UNIQUE NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS usage_daily (
                 user_id TEXT NOT NULL,
                 date_utc TEXT NOT NULL,

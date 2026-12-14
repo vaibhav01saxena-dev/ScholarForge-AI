@@ -11,6 +11,8 @@ from app.db.database import ensure_storage_dirs, init_db
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Refuse invalid auth profiles before opening or recovering any data.
+    _ = settings.auth_mode
     ensure_storage_dirs()
     init_db()
     yield

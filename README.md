@@ -8,13 +8,15 @@ Manual writing is optional: users supply inputs and evidence, generate an editab
 
 ## Live Demo (Free-Tier Portfolio Deployment)
 
+> **Safety notice** — Keep the existing public build closed to reviewers pending containment and verification. Do not submit confidential work or credentials. The local reliability branch has a different session contract. It has not been deployed.
+
 - **Frontend (Vercel Hobby)**: https://scholarforge-ai-puce.vercel.app
 - **Backend API (Render Free)**: https://scholarforge-api-obge.onrender.com
 
 > **Important Free-Tier & Demo Disclosures**:
 > - **Ephemeral Storage**: The Render Free web service uses an ephemeral container filesystem; uploaded PDFs, SQLite records, and generated drafts reset on redeploy or inactivity spin-down.
 > - **Cold Starts**: After ~15 minutes of inactivity, the Render backend spins down and takes ~30–60 seconds to wake on the first request.
-> - **Shared Demo Identity**: Reviewers signing in with the Demo Access Passcode share a single `demo-reviewer` identity (`4`-hour JWT session, per-IP passcode rate limiting). This deployment is for portfolio demonstration, not permanent or multi-user production hosting.
+> - **Pre-R1 shared identity** — The audited deployment assigned passcode visitors to one workspace. Treat all existing shared material as potentially visible to other passcode holders.
 > - **Resource Limits**: Runs on a single Render Free instance (`512 MB` RAM) with `200`-level health checks and bounded Playwright/export concurrency. Live AI generation requires `GEMINI_API_KEY` to be configured on the Render service.
 
 ---
@@ -159,6 +161,16 @@ npm run dev
 ## Environment Variables (Placeholders Only)
 
 See [.env.example](.env.example) for the full template. Never commit `.env` or `.env.local` files.
+
+### Authentication profiles on the reliability branch
+
+The API checks the profile before opening storage. With no settings it refuses startup. Preserve existing environment files. Edit only the profile fields required for your intended environment.
+
+- **Local single user** requires `APP_ENV=development`, `DEV_AUTH_BYPASS=true`, empty demo and Supabase settings and no strict invite enforcement. Bind directly to loopback. Every local client shares the local workspace. Never forward or tunnel this server.
+- **Temporary demo** uses `APP_ENV=production`, `DEV_AUTH_BYPASS=false`, a private `DEMO_ACCESS_CODE` and an independent random `DEMO_JWT_SECRET` of at least 32 bytes. Leave Supabase settings and strict invite enforcement off. Use synthetic samples only. The same tab can reauthenticate with the passcode for up to 24 hours. Signing out ends access.
+- **Supabase** uses production with bypass off, `SUPABASE_URL` set to the project HTTPS origin and exactly one backend verifier. Use `SUPABASE_JWT_SECRET` for HS256 or `SUPABASE_SERVICE_ROLE_KEY` for remote user verification. Leave demo keys empty. Build the frontend with matching `NEXT_PUBLIC_SUPABASE_URL` and the public `NEXT_PUBLIC_SUPABASE_ANON_KEY`. Keep both server keys private. Invite enforcement remains under review.
+
+The following example is for local use only. Set the frontend API URL to the actual listening port.
 
 ```env
 NEXT_PUBLIC_API_URL=http://localhost:8002

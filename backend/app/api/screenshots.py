@@ -110,6 +110,7 @@ async def capture_screenshots(
     dest_dir = (
         settings.uploads_dir
         / "screenshots"
+        / user.id
         / payload.workspace_type
         / (payload.project_id or "library")
     )
@@ -205,6 +206,7 @@ async def upload_manual_screenshot(
     dest_dir = (
         settings.uploads_dir
         / "screenshots"
+        / user.id
         / workspace_type
         / (clean_pid or "library")
     )

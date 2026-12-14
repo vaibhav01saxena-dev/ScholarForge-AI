@@ -1,5 +1,7 @@
 # ScholarForge AI — Private Beta Deployment Guide
 
+> **R1 safety hold** — This guide describes infrastructure options. Keep public access suspended until separately approved. The new frontend and backend must be released together with a single [authentication profile](README.md#authentication-profiles-on-the-reliability-branch). The existing Compose file forwards Supabase settings only. Never enable development bypass behind a proxy. Preserve shared historical records separately and do not assign them to new demo visitors.
+
 ## Architecture & Persistent Storage
 - **Frontend**: Next.js standalone server on port `3000`.
 - **Backend**: FastAPI + Uvicorn + headless Playwright Chromium on port `8001`.

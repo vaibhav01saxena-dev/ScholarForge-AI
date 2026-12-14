@@ -1,4 +1,4 @@
-import { getCachedAccessToken } from "@/lib/supabase/client";
+import { AuthError, checkAccess, requireAccess, type DemoCredentials } from "@/lib/auth-session";
 
 export type WorkspaceType = "project_report" | "research_paper";
 export type WorkspaceScope = "shared" | WorkspaceType;
@@ -117,17 +117,25 @@ export const API_BASE_URL =
 const MAX_PDF_BYTES = 20 * 1024 * 1024;
 const MAX_SUPPORTING_BYTES = 10 * 1024 * 1024;
 
-async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getCachedAccessToken();
+async function protectedFetch(path: string, init?: RequestInit) {
+  const access = requireAccess();
+  const { token } = access;
   const res = await fetch(`${API_BASE_URL}${path}`, {
     ...init,
+    cache: "no-store",
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...init?.headers,
     },
   });
+  checkAccess(access, res.status);
+  return res;
+}
 
+async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const access = requireAccess();
+  const res = await protectedFetch(path, init);
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
     try {
@@ -144,7 +152,9 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   if (res.status === 204) {
     return undefined as T;
   }
-  return res.json() as Promise<T>;
+  const data: T = await res.json();
+  checkAccess(access, res.status);
+  return data;
 }
 
 function uploadWithProgress<T>(
@@ -155,7 +165,8 @@ function uploadWithProgress<T>(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", `${API_BASE_URL}${path}`);
-    const token = getCachedAccessToken();
+    const access = requireAccess();
+    const { token } = access;
     if (token) {
       xhr.setRequestHeader("Authorization", `Bearer ${token}`);
     }
@@ -167,6 +178,12 @@ function uploadWithProgress<T>(
     };
 
     xhr.onload = () => {
+      try {
+        checkAccess(access, xhr.status);
+      } catch (error) {
+        reject(error);
+        return;
+      }
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(xhr.responseText) as T);
@@ -247,14 +264,13 @@ export function deleteReference(refId: string): Promise<void> {
 }
 
 export async function fetchAuthenticatedBlobUrl(path: string): Promise<string> {
-  const token = getCachedAccessToken();
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
+  const access = requireAccess();
+  const res = await protectedFetch(path);
   if (!res.ok) {
     throw new Error(`Request failed (${res.status})`);
   }
   const blob = await res.blob();
+  checkAccess(access, res.status);
   return URL.createObjectURL(blob);
 }
 
@@ -262,10 +278,8 @@ export async function downloadAuthenticatedFile(
   path: string,
   fallbackFilename: string
 ): Promise<void> {
-  const token = getCachedAccessToken();
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
+  const access = requireAccess();
+  const res = await protectedFetch(path);
   if (!res.ok) {
     let detail = `Download failed (${res.status})`;
     try {
@@ -280,6 +294,7 @@ export async function downloadAuthenticatedFile(
   const match = disp.match(/filename="?([^"]+)"?/i);
   const filename = match?.[1] || fallbackFilename;
   const blob = await res.blob();
+  checkAccess(access, res.status);
   const url = URL.createObjectURL(blob);
   try {
     const a = document.createElement("a");
@@ -1111,33 +1126,55 @@ export function validateInviteCode(
   code: string,
   consume: boolean = false
 ): Promise<{ valid: boolean }> {
-  return apiRequest<{ valid: boolean }>("/api/v1/auth/validate-invite", {
+  return authRequest<{ valid: boolean }>("/validate-invite", {
     method: "POST",
     body: JSON.stringify({ code, consume }),
   });
 }
 
 export interface AuthConfigResponse {
+  mode: "demo" | "supabase" | "local";
   supabase_configured: boolean;
   dev_bypass_active: boolean;
   invite_only: boolean;
   demo_access_enabled: boolean;
 }
 
-export function getAuthConfig(): Promise<AuthConfigResponse> {
-  return apiRequest<AuthConfigResponse>("/api/v1/auth/config");
+async function authRequest<T>(path: string, init: RequestInit = {}, token?: string): Promise<T> {
+  try {
+    const response = await fetch(`${API_BASE_URL}/api/v1/auth${path}`, {
+      ...init,
+      cache: "no-store",
+      signal: AbortSignal.timeout(75000),
+      headers: {
+        ...(init.body ? { "Content-Type": "application/json" } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+    });
+    if (!response.ok) throw new AuthError(response.status);
+    return response.status === 204 ? undefined as T : await response.json();
+  } catch (error) {
+    throw error instanceof AuthError ? error : new AuthError(0);
+  }
 }
 
-export function createDemoSession(
-  passcode: string
-): Promise<{ access_token: string; token_type: string }> {
-  return apiRequest<{ access_token: string; token_type: string }>(
-    "/api/v1/auth/demo-session",
-    {
-      method: "POST",
-      body: JSON.stringify({ passcode }),
-    }
-  );
+export function getAuthConfig() {
+  return authRequest<AuthConfigResponse>("/config");
+}
+
+export function verifySession(token?: string) {
+  return authRequest<{ id: string; email: string }>("/me", {}, token);
+}
+
+export function createDemoSession(passcode: string, resume?: string) {
+  return authRequest<DemoCredentials>("/demo-session", {
+    method: "POST",
+    body: JSON.stringify({ passcode, resume_token: resume }),
+  });
+}
+
+export function logoutDemo(token: string) {
+  return authRequest<void>("/demo-logout", { method: "POST" }, token);
 }
 
 export interface ValidationIssue {

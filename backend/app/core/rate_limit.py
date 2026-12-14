@@ -32,4 +32,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Too many requests. Please slow down."},
             )
         bucket.append(now)
-        return await call_next(request)
+        response = await call_next(request)
+        # Never reuse a previous owner's credentials, JSON, file or export from a cache.
+        if request.url.path.startswith("/api/v1/"):
+            response.headers["Cache-Control"] = "private, no-store"
+        return response

@@ -15,6 +15,7 @@ def _make_jwt(user_id: str, secret: str) -> str:
         "sub": user_id,
         "email": f"{user_id}@example.com",
         "aud": "authenticated",
+        "iss": "https://proj.supabase.co/auth/v1",
         "exp": datetime.now(timezone.utc) + timedelta(hours=1),
     }
     return jwt.encode(payload, secret, algorithm="HS256")
@@ -24,7 +25,9 @@ def _make_jwt(user_id: str, secret: str) -> str:
 def prod_client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     monkeypatch.setattr(settings, "app_env", "production")
-    monkeypatch.setattr(settings, "dev_auth_bypass", True)  # Must be ignored in production
+    # A conflicting production bypass now fails earlier, at startup (test_invalid_profiles_fail_before_storage).
+    monkeypatch.setattr(settings, "dev_auth_bypass", False)
+    monkeypatch.setattr(settings, "supabase_url", "https://proj.supabase.co")
     monkeypatch.setattr(settings, "supabase_jwt_secret", "unit-test-jwt-secret-key-32-bytes")
     monkeypatch.setattr(settings, "beta_invite_codes", "BETA-VALID-1")
     monkeypatch.setattr(settings, "invite_only_signup", True)
@@ -142,7 +145,7 @@ def test_quotas_and_invite_only_registration(prod_client: TestClient, monkeypatc
 def test_jwt_claims_and_storage_global_quotas(prod_client: TestClient, monkeypatch):
     secret = settings.supabase_jwt_secret
     # Missing exp claim must be rejected
-    no_exp_tok = jwt.encode({"sub": "u1", "aud": "authenticated"}, secret, algorithm="HS256")
+    no_exp_tok = jwt.encode({"sub": "u1", "aud": "authenticated", "iss": "https://proj.supabase.co/auth/v1"}, secret, algorithm="HS256")
     assert (
         prod_client.get(
             "/api/v1/auth/me", headers={"Authorization": f"Bearer {no_exp_tok}"}
@@ -259,6 +262,7 @@ def test_strict_invite_allowlist_and_atomic_quota_concurrency(prod_client: TestC
 def test_demo_passcode_session_in_production(prod_client: TestClient, monkeypatch):
     """Verify demo passcode endpoint issues valid Bearer JWT without enabling dev_auth_bypass."""
     monkeypatch.setattr(settings, "supabase_jwt_secret", "")
+    monkeypatch.setattr(settings, "supabase_url", "")
     monkeypatch.setattr(settings, "demo_access_code", "DEMO-PORTFOLIO-2026")
     monkeypatch.setattr(settings, "demo_jwt_secret", "demo-signing-secret-at-least-32-bytes")
 

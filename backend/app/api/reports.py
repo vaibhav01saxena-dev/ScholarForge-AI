@@ -40,17 +40,12 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _fetch_draft_response(draft_id: str, user_id: str | None = None) -> ReportDraftResponse:
+def _fetch_draft_response(draft_id: str, user_id: str) -> ReportDraftResponse:
     with get_db() as conn:
-        if user_id is not None:
-            draft = conn.execute(
-                "SELECT * FROM report_drafts WHERE id = ? AND user_id = ?",
-                (draft_id, user_id),
-            ).fetchone()
-        else:
-            draft = conn.execute(
-                "SELECT * FROM report_drafts WHERE id = ?", (draft_id,)
-            ).fetchone()
+        draft = conn.execute(
+            "SELECT * FROM report_drafts WHERE id = ? AND user_id = ?",
+            (draft_id, user_id),
+        ).fetchone()
         if not draft:
             raise HTTPException(status_code=404, detail="Report draft not found.")
         ch_rows = conn.execute(
@@ -128,8 +123,8 @@ async def _run_chapter_loop(
     only_failed: bool = False,
 ) -> None:
     try:
-        draft_data = _fetch_draft_response(draft_id)
-        ctx = load_project_context(draft_data.project_id)
+        draft_data = _fetch_draft_response(draft_id, user_id)
+        ctx = load_project_context(draft_data.project_id, user_id)
         all_ch_dicts = [c.model_dump() for c in draft_data.chapters]
 
         any_failed = False
@@ -273,12 +268,9 @@ def create_report_outline(
     user: AuthUser = Depends(get_current_user),
 ) -> ReportDraftResponse:
     try:
-        ctx = load_project_context(payload.project_id)
+        ctx = load_project_context(payload.project_id, user.id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    if ctx.project.get("user_id") != user.id:
-        raise HTTPException(status_code=404, detail="Project not found.")
 
     if ctx.project.get("workspace_type") != "project_report":
         raise HTTPException(
@@ -499,7 +491,7 @@ async def regenerate_single_chapter(
 ) -> ReportDraftResponse:
     draft = _fetch_draft_response(draft_id, user.id)
     check_and_consume_generation_quota(user.id)
-    ctx = load_project_context(draft.project_id)
+    ctx = load_project_context(draft.project_id, user.id)
     all_ch_dicts = [c.model_dump() for c in draft.chapters]
 
     target = None
@@ -514,7 +506,7 @@ async def regenerate_single_chapter(
         raise HTTPException(status_code=404, detail="Chapter not found in draft.")
     if target.content_markdown.strip():
         save_section_version(
-            "project_report", draft_id, chapter_id, target.content_markdown, "Before regenerate"
+            "project_report", draft_id, chapter_id, target.content_markdown, "Before regenerate", user_id=user.id
         )
 
     provider = payload.provider if payload else None
@@ -587,6 +579,6 @@ def update_chapter_content(
         )
     if old_md.strip() and old_md != payload.content_markdown:
         save_section_version(
-            "project_report", draft_id, chapter_id, old_md, "Autosave / edit"
+            "project_report", draft_id, chapter_id, old_md, "Autosave / edit", user_id=user.id
         )
-    return _fetch_draft_response(draft_id)
+    return _fetch_draft_response(draft_id, user.id)

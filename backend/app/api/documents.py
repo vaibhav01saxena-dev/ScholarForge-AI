@@ -43,7 +43,8 @@ def save_section_version(
     section_id: str,
     content_markdown: str,
     note: str = "",
-    user_id: str = "dev-local-user",
+    *,
+    user_id: str,
 ) -> None:
     if not content_markdown.strip():
         return

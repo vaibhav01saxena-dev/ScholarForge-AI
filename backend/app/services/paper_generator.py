@@ -112,11 +112,11 @@ def _humanize_models(raw_models: list[str]) -> tuple[list[str], list[str]]:
     return orm_models[:12], api_schemas[:12]
 
 
-def load_paper_context(project_id: str) -> PaperContext:
+def load_paper_context(project_id: str, user_id: str) -> PaperContext:
     """Load already-extracted research paper project data, repo evidence, screenshots, and approved citations."""
     with get_db() as conn:
         proj = conn.execute(
-            "SELECT * FROM projects WHERE id = ?", (project_id,)
+            "SELECT * FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id)
         ).fetchone()
         if not proj:
             raise ValueError("Project not found.")

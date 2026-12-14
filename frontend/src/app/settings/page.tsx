@@ -48,15 +48,8 @@ const THEMES: {
 
 export default function SettingsPage() {
   const { theme, setTheme, showToast } = useApp();
-  const { user, isSupabaseConfigured, signIn, signUp, signOut } = useAuth();
+  const { user, mode, signOut } = useAuth();
   const [tab, setTab] = React.useState("Appearance");
-
-  const [email, setEmail] = React.useState("");
-  const [password, setPassword] = React.useState("");
-  const [inviteCode, setInviteCode] = React.useState("");
-  const [authMode, setAuthMode] = React.useState<"signin" | "signup">("signin");
-  const [authMsg, setAuthMsg] = React.useState<string | null>(null);
-  const [authErr, setAuthErr] = React.useState<string | null>(null);
 
   const [usage, setUsage] = React.useState<UsageSummary | null>(null);
   const [aiStatus, setAiStatus] = React.useState<AIStatusResponse | null>(null);
@@ -65,23 +58,6 @@ export default function SettingsPage() {
     getUsageSummary().then(setUsage).catch(() => {});
     getAIStatus().then(setAiStatus).catch(() => {});
   }, [user]);
-
-  const handleAuthSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthErr(null);
-    setAuthMsg(null);
-    try {
-      if (authMode === "signin") {
-        await signIn(email, password);
-        setAuthMsg("Signed in.");
-      } else {
-        await signUp(email, password, inviteCode);
-        setAuthMsg("Registration submitted.");
-      }
-    } catch (err) {
-      setAuthErr(err instanceof Error ? err.message : "Authentication failed.");
-    }
-  };
 
   return (
     <div className="mx-auto max-w-[920px] space-y-6 pb-16">
@@ -158,17 +134,17 @@ export default function SettingsPage() {
         <div className="space-y-4">
           <section className="card space-y-4 p-5">
             <Kicker>Account &amp; Beta Access</Kicker>
-            {!isSupabaseConfigured ? (
+            {mode === "local" ? (
               <p className="text-xs" style={{ color: "var(--text-dim)" }}>
                 Running in local development mode without cloud sign-in. Drafts
                 and evidence are stored locally on the backend.
               </p>
-            ) : user ? (
+            ) : (
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="text-xs">
-                  <p className="font-medium">{user.email}</p>
+                  <p className="font-medium">{mode === "demo" ? "Temporary demo session" : user?.email}</p>
                   <p className="mono text-[11px]" style={{ color: "var(--text-dim)" }}>
-                    User ID: {user.id}
+                    {mode === "demo" ? "Use sample files only. Signing out ends access." : user?.id}
                   </p>
                 </div>
                 <button
@@ -179,64 +155,6 @@ export default function SettingsPage() {
                   Sign Out
                 </button>
               </div>
-            ) : (
-              <form onSubmit={handleAuthSubmit} className="max-w-md space-y-3">
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${authMode === "signin" ? "btn-primary" : "btn-outline"}`}
-                    onClick={() => setAuthMode("signin")}
-                  >
-                    Sign In
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-sm ${authMode === "signup" ? "btn-primary" : "btn-outline"}`}
-                    onClick={() => setAuthMode("signup")}
-                  >
-                    Register (Invite Only)
-                  </button>
-                </div>
-                <input
-                  className="input"
-                  type="email"
-                  required
-                  placeholder="Email address"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-                <input
-                  className="input"
-                  type="password"
-                  required
-                  placeholder="Password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                />
-                {authMode === "signup" ? (
-                  <input
-                    className="input"
-                    type="text"
-                    required
-                    placeholder="Beta invite code"
-                    value={inviteCode}
-                    onChange={(e) => setInviteCode(e.target.value)}
-                  />
-                ) : null}
-                {authErr ? (
-                  <p className="text-xs" style={{ color: "var(--warn)" }}>
-                    {authErr}
-                  </p>
-                ) : null}
-                {authMsg ? (
-                  <p className="text-xs" style={{ color: "var(--success)" }}>
-                    {authMsg}
-                  </p>
-                ) : null}
-                <button type="submit" className="btn btn-primary btn-sm">
-                  {authMode === "signin" ? "Sign In" : "Create Account"}
-                </button>
-              </form>
             )}
           </section>
 

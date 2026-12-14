@@ -1,7 +1,18 @@
 from pathlib import Path
+from urllib.parse import urlsplit
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
+
+
+def _valid_auth_origin(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        return bool(parts.scheme == "https" and parts.hostname and parts.username is None
+                    and not any(c.isspace() for c in url) and not parts.query
+                    and not parts.fragment and not parts.path and parts.port != 0)
+    except ValueError:
+        return False
 
 
 class Settings(BaseSettings):
@@ -9,8 +20,8 @@ class Settings(BaseSettings):
 
     app_name: str = "ScholarForge AI API"
     app_version: str = "0.2.0"
-    app_env: str = "development"
-    dev_auth_bypass: bool = True
+    app_env: str = "production"
+    dev_auth_bypass: bool = False
     api_port: int = 8002
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
@@ -55,6 +66,33 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def auth_mode(self) -> str:
+        """Resolve one complete profile, without an implicit fallback or key priority."""
+        env = self.app_env.strip().lower()
+        demo = self.demo_access_code.strip()
+        key = self.demo_jwt_secret.strip()
+        url = self.supabase_url.strip()
+        local_key = self.supabase_jwt_secret.strip()
+        remote_key = self.supabase_service_role_key.strip()
+        external = bool(url or local_key or remote_key)
+        if self.dev_auth_bypass:
+            if env == "development" and not (external or demo or key or self.enforce_invite_allowlist):
+                return "local"
+        elif env in {"development", "production"}:
+            if (demo and len(demo) <= 128 and demo != key and len(key.encode()) >= 32
+                    and not external and not self.enforce_invite_allowlist):
+                return "demo"
+            if (not (demo or key) and _valid_auth_origin(url.rstrip("/"))
+                    and bool(local_key) != bool(remote_key)
+                    and (not local_key or len(local_key.encode()) >= 32)
+                    and (not self.enforce_invite_allowlist or self.invite_only_signup)):
+                return "supabase"
+        raise RuntimeError(
+            "Authentication configuration is incomplete or conflicting. "
+            "Choose explicit loopback development, isolated demo or Supabase."
+        )
 
     @property
     def cors_origin_list(self) -> list[str]:

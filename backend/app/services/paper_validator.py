@@ -28,11 +28,12 @@ METADATA_OVERCLAIM_RE = re.compile(
 
 async def validate_paper_manuscript(
     draft: PaperDraftResponse,
+    user_id: str,
     llm_review: bool = False,
     provider: str | None = None,
 ) -> PaperValidationResponse:
     """Run deterministic manuscript-level quality & grounding checks (optional bounded LLM review)."""
-    ctx = load_paper_context(draft.project_id)
+    ctx = load_paper_context(draft.project_id, user_id)
     shared = build_shared_research_context(
         ctx=ctx,
         citation_style=draft.citation_style,

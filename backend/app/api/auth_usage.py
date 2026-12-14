@@ -1,5 +1,6 @@
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
+import hashlib
+import secrets
 import hmac
 import time
 
@@ -7,7 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 import jwt
 from pydantic import BaseModel, Field
 
-from app.core.auth import AuthUser, get_current_user
+from app.core.auth import AuthUser, DEMO_AUDIENCE, DEMO_ISSUER, auth_mode_for, get_current_user
+from app.db.database import get_db
 from app.core.config import settings
 from app.services.usage_limits import (
     get_user_usage_summary,
@@ -24,23 +26,18 @@ class InviteCheckRequest(BaseModel):
 
 class DemoSessionRequest(BaseModel):
     passcode: str = Field(default="", max_length=128)
+    resume_token: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 @router.get("/auth/config")
-def get_auth_config() -> dict[str, object]:
-    """Public auth readiness metadata (never exposes secrets)."""
+def get_auth_config(request: Request) -> dict[str, object]:
+    mode = auth_mode_for(request)
     return {
-        "supabase_configured": bool(
-            settings.supabase_url.strip()
-            and (settings.supabase_jwt_secret.strip() or settings.supabase_service_role_key.strip())
-        ),
-        "dev_bypass_active": (
-            settings.app_env.strip().lower() == "development" and settings.dev_auth_bypass
-        ),
+        "mode": mode,
+        "supabase_configured": mode == "supabase",
+        "dev_bypass_active": mode == "local",
         "invite_only": settings.invite_only_signup,
-        "demo_access_enabled": bool(
-            settings.demo_access_code.strip() and settings.demo_jwt_secret.strip()
-        ),
+        "demo_access_enabled": mode == "demo",
     }
 
 
@@ -67,29 +64,50 @@ def create_demo_session(payload: DemoSessionRequest, request: Request) -> dict[s
 
     expected = settings.demo_access_code.strip()
     secret = settings.demo_jwt_secret.strip()
-    if not expected or not secret:
+    if auth_mode_for(request) != "demo":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Demo passcode access is not enabled on this server.",
         )
-    if not hmac.compare_digest(payload.passcode.strip(), expected):
+    if not hmac.compare_digest(payload.passcode.strip().encode(), expected.encode()):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Invalid demo access passcode.",
         )
-    now = datetime.now(timezone.utc)
+    now = int(time.time())
+    # The tab must prove possession AND supply the passcode to resume.
+    resume = payload.resume_token or secrets.token_urlsafe(32)
+    digest = hashlib.sha256(resume.encode()).hexdigest()
+    with get_db() as conn:
+        conn.execute("DELETE FROM demo_sessions WHERE expires_at <= ?", (now,))
+        if payload.resume_token:
+            row = conn.execute(
+                "SELECT user_id, expires_at FROM demo_sessions WHERE resume_hash = ?", (digest,)
+            ).fetchone()
+            if not row:
+                raise HTTPException(401, "This temporary workspace is no longer available.")
+            uid, deadline = row["user_id"], row["expires_at"]
+        else:
+            uid, deadline = "demo-" + secrets.token_hex(16), now + 86400
+            conn.execute(
+                "INSERT INTO demo_sessions(user_id, resume_hash, expires_at) VALUES (?, ?, ?)",
+                (uid, digest, deadline),
+            )
     token = jwt.encode(
-        {
-            "sub": "demo-reviewer",
-            "email": "demo@scholarforge.local",
-            "aud": "authenticated",
-            "iat": now,
-            "exp": now + timedelta(hours=4),
-        },
+        {"iss": DEMO_ISSUER, "sub": uid, "aud": DEMO_AUDIENCE, "iat": now,
+         "exp": min(now + 4 * 3600, deadline), "jti": secrets.token_hex(16)},
         secret,
         algorithm="HS256",
     )
-    return {"access_token": token, "token_type": "bearer"}
+    return {"access_token": token, "token_type": "bearer", "resume_token": resume}
+
+
+@router.post("/auth/demo-logout", status_code=204)
+def end_demo_session(user: AuthUser = Depends(get_current_user)) -> None:
+    if settings.auth_mode != "demo":
+        raise HTTPException(403, "Demo access is disabled.")
+    with get_db() as conn:
+        conn.execute("DELETE FROM demo_sessions WHERE user_id = ?", (user.id,))
 
 
 @router.get("/auth/me")

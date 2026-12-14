@@ -41,17 +41,12 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _fetch_paper_response(draft_id: str, user_id: str | None = None) -> PaperDraftResponse:
+def _fetch_paper_response(draft_id: str, user_id: str) -> PaperDraftResponse:
     with get_db() as conn:
-        if user_id is not None:
-            draft = conn.execute(
-                "SELECT * FROM paper_drafts WHERE id = ? AND user_id = ?",
-                (draft_id, user_id),
-            ).fetchone()
-        else:
-            draft = conn.execute(
-                "SELECT * FROM paper_drafts WHERE id = ?", (draft_id,)
-            ).fetchone()
+        draft = conn.execute(
+            "SELECT * FROM paper_drafts WHERE id = ? AND user_id = ?",
+            (draft_id, user_id),
+        ).fetchone()
         if not draft:
             raise HTTPException(status_code=404, detail="Research paper draft not found.")
         sec_rows = conn.execute(
@@ -121,8 +116,8 @@ async def _run_paper_loop(
     only_failed: bool = False,
 ) -> None:
     try:
-        draft_data = _fetch_paper_response(draft_id)
-        ctx = load_paper_context(draft_data.project_id)
+        draft_data = _fetch_paper_response(draft_id, user_id)
+        ctx = load_paper_context(draft_data.project_id, user_id)
         shared_ctx = build_shared_research_context(
             ctx=ctx,
             citation_style=draft_data.citation_style,
@@ -267,12 +262,9 @@ def create_paper_outline(
     user: AuthUser = Depends(get_current_user),
 ) -> PaperDraftResponse:
     try:
-        ctx = load_paper_context(payload.project_id)
+        ctx = load_paper_context(payload.project_id, user.id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    if ctx.project.get("user_id") != user.id:
-        raise HTTPException(status_code=404, detail="Project not found.")
 
     if ctx.project.get("workspace_type") != "research_paper":
         raise HTTPException(
@@ -504,13 +496,13 @@ async def regenerate_paper_section(
 ) -> PaperDraftResponse:
     draft = _fetch_paper_response(draft_id, user.id)
     check_and_consume_generation_quota(user.id)
-    ctx = load_paper_context(draft.project_id)
+    ctx = load_paper_context(draft.project_id, user.id)
     target = next((s for s in draft.sections if s.id == section_id), None)
     if not target:
         raise HTTPException(status_code=404, detail="Section not found in draft.")
     if target.content_markdown.strip():
         save_section_version(
-            "research_paper", draft_id, section_id, target.content_markdown, "Before regenerate"
+            "research_paper", draft_id, section_id, target.content_markdown, "Before regenerate", user_id=user.id
         )
 
     provider = payload.provider if payload else None
@@ -580,9 +572,9 @@ def update_paper_section_content(
         )
     if old_md.strip() and old_md != payload.content_markdown:
         save_section_version(
-            "research_paper", draft_id, section_id, old_md, "Autosave / edit"
+            "research_paper", draft_id, section_id, old_md, "Autosave / edit", user_id=user.id
         )
-    return _fetch_paper_response(draft_id)
+    return _fetch_paper_response(draft_id, user.id)
 
 
 @router.post("/{draft_id}/validate", response_model=PaperValidationResponse)
@@ -596,5 +588,5 @@ async def validate_paper_endpoint(
     if llm_review:
         check_and_consume_generation_quota(user.id)
     return await validate_paper_manuscript(
-        draft, llm_review=llm_review, provider=provider
+        draft, user_id=user.id, llm_review=llm_review, provider=provider
     )

@@ -47,11 +47,11 @@ class ProjectContext:
     supporting_excerpts: list[str] = field(default_factory=list)
 
 
-def load_project_context(project_id: str) -> ProjectContext:
+def load_project_context(project_id: str, user_id: str) -> ProjectContext:
     """Load already-extracted project, reference, repo, and screenshot data from SQLite."""
     with get_db() as conn:
         proj = conn.execute(
-            "SELECT * FROM projects WHERE id = ?", (project_id,)
+            "SELECT * FROM projects WHERE id = ? AND user_id = ?", (project_id, user_id)
         ).fetchone()
         if not proj:
             raise ValueError("Project not found.")

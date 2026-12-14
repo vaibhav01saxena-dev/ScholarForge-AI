@@ -20,7 +20,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     ensure_storage_dirs(tmp_path)
     init_db(tmp_path / "scholarforge.db")
-    with TestClient(app) as test_client:
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 4000)) as test_client:
         yield test_client
 
 
