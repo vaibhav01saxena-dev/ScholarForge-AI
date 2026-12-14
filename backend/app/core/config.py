@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     app_env: str = "production"
     dev_auth_bypass: bool = False
     api_port: int = 8002
+    build_revision: str = ""
+    trusted_proxy_cidrs: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
     # Usage & cost limits
@@ -93,6 +95,11 @@ class Settings(BaseSettings):
             "Authentication configuration is incomplete or conflicting. "
             "Choose explicit loopback development, isolated demo or Supabase."
         )
+
+    @property
+    def invite_required(self) -> bool:
+        # A legacy false allowlist switch cannot disable an invite-only deployment.
+        return self.auth_mode == "supabase" and self.invite_only_signup
 
     @property
     def cors_origin_list(self) -> list[str]:

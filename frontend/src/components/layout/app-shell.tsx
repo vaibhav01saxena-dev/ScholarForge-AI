@@ -9,6 +9,8 @@
 import React from "react";
 import { usePathname } from "next/navigation";
 import { NavDrawer } from "./nav-drawer";
+import { connect, serviceState, serviceText, subscribeService } from "@/lib/connection";
+import { cancelPageReads } from "@/lib/transport";
 
 const TITLES: Record<string, { crumb: string; title: string }> = {
   "/": { crumb: "Studio", title: "Home" },
@@ -26,6 +28,13 @@ const TITLES: Record<string, { crumb: string; title: string }> = {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const svc = React.useSyncExternalStore(subscribeService, serviceState, () => "connecting" as const);
+
+  React.useEffect(() => {
+    return () => {
+      cancelPageReads();
+    };
+  }, [pathname]);
 
   if (pathname === "/login") {
     return <div className="relative z-[1] min-h-screen">{children}</div>;
@@ -58,7 +67,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </header>
 
       <main className="min-w-0 flex-1 overflow-x-hidden px-4 py-7 sm:px-8 lg:px-10">
-        <div className="mx-auto w-full max-w-[1240px]">{children}</div>
+        <div className="mx-auto w-full max-w-[1240px]">
+          {svc !== "ready" ? (
+            <div
+              role="status"
+              className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-md border px-4 py-2.5 text-xs"
+              style={{
+                borderColor: svc === "unavailable" || svc === "configuration" ? "var(--warn)" : "var(--line)",
+                background: "var(--surface)",
+                color: svc === "unavailable" || svc === "configuration" ? "var(--warn)" : "var(--text-dim)",
+              }}
+            >
+              <span>{serviceText[svc]}</span>
+              {svc === "unavailable" || svc === "configuration" ? (
+                <button type="button" className="btn btn-sm btn-outline" onClick={() => connect()}>
+                  Retry connection
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {children}
+        </div>
       </main>
     </div>
   );

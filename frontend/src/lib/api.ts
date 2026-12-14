@@ -1,4 +1,6 @@
-import { AuthError, checkAccess, requireAccess, type DemoCredentials } from "@/lib/auth-session";
+import type { DemoCredentials } from "./auth-session";
+import { apiRequest, authRequest, readFile, uploadWithProgress } from "./transport";
+export { API_BASE_URL } from "./connection";
 
 export type WorkspaceType = "project_report" | "research_paper";
 export type WorkspaceScope = "shared" | WorkspaceType;
@@ -111,117 +113,13 @@ export type ProjectPayload = Omit<
   "id" | "supporting_docs" | "created_at" | "updated_at"
 >;
 
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://localhost:8002";
 
 const MAX_PDF_BYTES = 20 * 1024 * 1024;
 const MAX_SUPPORTING_BYTES = 10 * 1024 * 1024;
 
-async function protectedFetch(path: string, init?: RequestInit) {
-  const access = requireAccess();
-  const { token } = access;
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    ...init,
-    cache: "no-store",
-    headers: {
-      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...init?.headers,
-    },
-  });
-  checkAccess(access, res.status);
-  return res;
-}
-
-async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const access = requireAccess();
-  const res = await protectedFetch(path, init);
-  if (!res.ok) {
-    let detail = `Request failed (${res.status})`;
-    try {
-      const data = await res.json();
-      if (typeof data?.detail === "string") {
-        detail = data.detail;
-      }
-    } catch {
-      // ignore non-JSON error body
-    }
-    throw new Error(detail);
-  }
-
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  const data: T = await res.json();
-  checkAccess(access, res.status);
-  return data;
-}
-
-function uploadWithProgress<T>(
-  path: string,
-  formData: FormData,
-  onProgress?: (percent: number) => void
-): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${API_BASE_URL}${path}`);
-    const access = requireAccess();
-    const { token } = access;
-    if (token) {
-      xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-    }
-
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable && onProgress) {
-        onProgress(Math.round((event.loaded / event.total) * 100));
-      }
-    };
-
-    xhr.onload = () => {
-      try {
-        checkAccess(access, xhr.status);
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          resolve(JSON.parse(xhr.responseText) as T);
-        } catch {
-          reject(new Error("Invalid JSON response from server."));
-        }
-      } else {
-        let detail = `Upload failed (${xhr.status})`;
-        try {
-          const parsed = JSON.parse(xhr.responseText);
-          if (typeof parsed?.detail === "string") detail = parsed.detail;
-        } catch {
-          // ignore
-        }
-        reject(new Error(detail));
-      }
-    };
-
-    xhr.onerror = () => {
-      reject(new Error("Network error: unable to reach FastAPI backend."));
-    };
-
-    xhr.send(formData);
-  });
-}
-
-export async function checkBackendHealth(): Promise<boolean> {
-  try {
-    const res = await fetch(`${API_BASE_URL}/health`);
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-export function listReferences(scope?: WorkspaceScope): Promise<ReferenceDocument[]> {
+export function listReferences(scope?: WorkspaceScope, signal?: AbortSignal): Promise<ReferenceDocument[]> {
   const query = scope ? `?scope=${encodeURIComponent(scope)}` : "";
-  return apiRequest<ReferenceDocument[]>(`/api/v1/references${query}`);
+  return apiRequest<ReferenceDocument[]>(`/api/v1/references${query}`, { signal });
 }
 
 export function uploadReferencePdf(
@@ -263,38 +161,15 @@ export function deleteReference(refId: string): Promise<void> {
   return apiRequest<void>(`/api/v1/references/${refId}`, { method: "DELETE" });
 }
 
-export async function fetchAuthenticatedBlobUrl(path: string): Promise<string> {
-  const access = requireAccess();
-  const res = await protectedFetch(path);
-  if (!res.ok) {
-    throw new Error(`Request failed (${res.status})`);
-  }
-  const blob = await res.blob();
-  checkAccess(access, res.status);
+export async function fetchAuthenticatedBlobUrl(path: string, signal?: AbortSignal): Promise<string> {
+  const { blob } = await readFile(path, false, signal);
   return URL.createObjectURL(blob);
 }
 
-export async function downloadAuthenticatedFile(
-  path: string,
-  fallbackFilename: string
-): Promise<void> {
-  const access = requireAccess();
-  const res = await protectedFetch(path);
-  if (!res.ok) {
-    let detail = `Download failed (${res.status})`;
-    try {
-      const parsed = await res.json();
-      if (typeof parsed?.detail === "string") detail = parsed.detail;
-    } catch {
-      // ignore
-    }
-    throw new Error(detail);
-  }
-  const disp = res.headers.get("content-disposition") || "";
+export async function downloadAuthenticatedFile(path: string, fallbackFilename: string): Promise<void> {
+  const { blob, disposition: disp } = await readFile(path, true);
   const match = disp.match(/filename="?([^"]+)"?/i);
   const filename = match?.[1] || fallbackFilename;
-  const blob = await res.blob();
-  checkAccess(access, res.status);
   const url = URL.createObjectURL(blob);
   try {
     const a = document.createElement("a");
@@ -312,10 +187,9 @@ export function getReferenceFilePath(refId: string): string {
   return `/api/v1/references/${refId}/file`;
 }
 
-export function listProjects(workspaceType: WorkspaceType): Promise<ProjectRecord[]> {
+export function listProjects(workspaceType: WorkspaceType, signal?: AbortSignal): Promise<ProjectRecord[]> {
   return apiRequest<ProjectRecord[]>(
-    `/api/v1/projects?workspace_type=${encodeURIComponent(workspaceType)}`
-  );
+    `/api/v1/projects?workspace_type=${encodeURIComponent(workspaceType)}`, { signal });
 }
 
 export function createProject(payload: ProjectPayload): Promise<ProjectRecord> {
@@ -413,13 +287,13 @@ export function listScreenshots(params?: {
   workspaceType?: WorkspaceScope;
   projectId?: string;
   sourceType?: "captured" | "uploaded";
-}): Promise<ScreenshotRecord[]> {
+}, signal?: AbortSignal): Promise<ScreenshotRecord[]> {
   const qs = new URLSearchParams();
   if (params?.workspaceType) qs.set("workspace_type", params.workspaceType);
   if (params?.projectId) qs.set("project_id", params.projectId);
   if (params?.sourceType) qs.set("source_type", params.sourceType);
   const query = qs.toString() ? `?${qs.toString()}` : "";
-  return apiRequest<ScreenshotRecord[]>(`/api/v1/screenshots${query}`);
+  return apiRequest<ScreenshotRecord[]>(`/api/v1/screenshots${query}`, { signal });
 }
 
 export function captureWebsiteScreenshots(payload: {
@@ -486,13 +360,12 @@ export function getScreenshotFilePath(shotId: string): string {
 
 export function listRepositoryAnalyses(
   workspaceType: WorkspaceType,
-  projectId: string
-): Promise<RepoAnalysisRecord[]> {
+  projectId: string, signal?: AbortSignal): Promise<RepoAnalysisRecord[]> {
   const qs = new URLSearchParams({
     workspace_type: workspaceType,
     project_id: projectId,
   });
-  return apiRequest<RepoAnalysisRecord[]>(`/api/v1/repositories?${qs.toString()}`);
+  return apiRequest<RepoAnalysisRecord[]>(`/api/v1/repositories?${qs.toString()}`, { signal });
 }
 
 export function analyzeGithubRepository(payload: {
@@ -604,20 +477,18 @@ export interface ReportDraftRecord {
   updated_at: string;
 }
 
-export function getAIStatus(): Promise<AIStatusResponse> {
-  return apiRequest<AIStatusResponse>("/api/v1/ai/status");
+export function getAIStatus(signal?: AbortSignal): Promise<AIStatusResponse> {
+  return apiRequest<AIStatusResponse>("/api/v1/ai/status", { signal });
 }
 
 export function getLatestReportDraft(
-  projectId: string
-): Promise<ReportDraftRecord | null> {
+  projectId: string, signal?: AbortSignal): Promise<ReportDraftRecord | null> {
   return apiRequest<ReportDraftRecord | null>(
-    `/api/v1/reports/by-project/${encodeURIComponent(projectId)}`
-  );
+    `/api/v1/reports/by-project/${encodeURIComponent(projectId)}`, { signal });
 }
 
-export function getReportDraft(draftId: string): Promise<ReportDraftRecord> {
-  return apiRequest<ReportDraftRecord>(`/api/v1/reports/${draftId}`);
+export function getReportDraft(draftId: string, signal?: AbortSignal): Promise<ReportDraftRecord> {
+  return apiRequest<ReportDraftRecord>(`/api/v1/reports/${draftId}`, { signal });
 }
 
 export function createReportOutline(payload: {
@@ -793,10 +664,9 @@ export function verifyDoi(doi: string): Promise<DiscoveredPaper> {
   );
 }
 
-export function listCitations(projectId: string): Promise<CitationRecord[]> {
+export function listCitations(projectId: string, signal?: AbortSignal): Promise<CitationRecord[]> {
   return apiRequest<CitationRecord[]>(
-    `/api/v1/citations?project_id=${encodeURIComponent(projectId)}`
-  );
+    `/api/v1/citations?project_id=${encodeURIComponent(projectId)}`, { signal });
 }
 
 export function addCitation(payload: {
@@ -832,15 +702,13 @@ export function deleteCitation(citationId: string): Promise<void> {
 }
 
 export function getLatestPaperDraft(
-  projectId: string
-): Promise<PaperDraftRecord | null> {
+  projectId: string, signal?: AbortSignal): Promise<PaperDraftRecord | null> {
   return apiRequest<PaperDraftRecord | null>(
-    `/api/v1/papers/by-project/${encodeURIComponent(projectId)}`
-  );
+    `/api/v1/papers/by-project/${encodeURIComponent(projectId)}`, { signal });
 }
 
-export function getPaperDraft(draftId: string): Promise<PaperDraftRecord> {
-  return apiRequest<PaperDraftRecord>(`/api/v1/papers/${draftId}`);
+export function getPaperDraft(draftId: string, signal?: AbortSignal): Promise<PaperDraftRecord> {
+  return apiRequest<PaperDraftRecord>(`/api/v1/papers/${draftId}`, { signal });
 }
 
 export function createPaperOutline(payload: {
@@ -984,12 +852,11 @@ export interface ExportPreflightResponse {
 }
 
 export function listSavedDocuments(
-  workspaceType?: WorkspaceType
-): Promise<SavedDocumentSummary[]> {
+  workspaceType?: WorkspaceType, signal?: AbortSignal): Promise<SavedDocumentSummary[]> {
   const qs = workspaceType
     ? `?workspace_type=${encodeURIComponent(workspaceType)}`
     : "";
-  return apiRequest<SavedDocumentSummary[]>(`/api/v1/documents${qs}`);
+  return apiRequest<SavedDocumentSummary[]>(`/api/v1/documents${qs}`, { signal });
 }
 
 export function renameSavedDocument(
@@ -1028,11 +895,9 @@ export function deleteSavedDocument(
 export function listSectionVersions(
   workspaceType: WorkspaceType,
   draftId: string,
-  sectionId: string
-): Promise<SectionVersionRecord[]> {
+  sectionId: string, signal?: AbortSignal): Promise<SectionVersionRecord[]> {
   return apiRequest<SectionVersionRecord[]>(
-    `/api/v1/versions/${workspaceType}/${draftId}/${sectionId}`
-  );
+    `/api/v1/versions/${workspaceType}/${draftId}/${sectionId}`, { signal });
 }
 
 export function restoreSectionVersion(
@@ -1092,11 +957,9 @@ export function refineFullDocument(
 
 export function getExportPreflight(
   workspaceType: WorkspaceType,
-  draftId: string
-): Promise<ExportPreflightResponse> {
+  draftId: string, signal?: AbortSignal): Promise<ExportPreflightResponse> {
   return apiRequest<ExportPreflightResponse>(
-    `/api/v1/exports/${workspaceType}/${draftId}/preflight`
-  );
+    `/api/v1/exports/${workspaceType}/${draftId}/preflight`, { signal });
 }
 
 export function getExportFilePath(
@@ -1118,17 +981,16 @@ export interface UsageSummary {
   max_concurrent_jobs: number;
 }
 
-export function getUsageSummary(): Promise<UsageSummary> {
-  return apiRequest<UsageSummary>("/api/v1/usage");
+export function getUsageSummary(signal?: AbortSignal): Promise<UsageSummary> {
+  return apiRequest<UsageSummary>("/api/v1/usage", { signal });
 }
 
 export function validateInviteCode(
-  code: string,
-  consume: boolean = false
+  code: string
 ): Promise<{ valid: boolean }> {
   return authRequest<{ valid: boolean }>("/validate-invite", {
     method: "POST",
-    body: JSON.stringify({ code, consume }),
+    body: JSON.stringify({ code }),
   });
 }
 
@@ -1140,22 +1002,10 @@ export interface AuthConfigResponse {
   demo_access_enabled: boolean;
 }
 
-async function authRequest<T>(path: string, init: RequestInit = {}, token?: string): Promise<T> {
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/v1/auth${path}`, {
-      ...init,
-      cache: "no-store",
-      signal: AbortSignal.timeout(75000),
-      headers: {
-        ...(init.body ? { "Content-Type": "application/json" } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-    });
-    if (!response.ok) throw new AuthError(response.status);
-    return response.status === 204 ? undefined as T : await response.json();
-  } catch (error) {
-    throw error instanceof AuthError ? error : new AuthError(0);
-  }
+export function claimInvite(code: string, token: string) {
+  return authRequest<{ approved: boolean }>("/claim-invite", {
+    method: "POST", body: JSON.stringify({ code }),
+  }, token);
 }
 
 export function getAuthConfig() {

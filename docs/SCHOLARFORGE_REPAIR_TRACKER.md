@@ -1,5 +1,9 @@
 # ScholarForge reliability repair tracker
 
+**R2 · 14 December 2026 · 39 open · 11 verified and resolved locally · 0 partial**
+
+Open by severity — 18 High, 20 Medium and 1 Low. The [R2 verification report](../SCHOLARFORGE_R2_REPORT.md) records root causes, changed files, tests, results and limits for each G02 and G03 finding (`79` backend cases and `20` Chromium cases passing on Windows; no deployment or push).
+
 **R1 · 14 December 2026 · 44 open · 6 verified and resolved locally · 0 partial**
 
 Open by severity — 19 High, 24 Medium and 1 Low. The [R1 verification report](../SCHOLARFORGE_R1_REPORT.md) records root causes, changed files, tests, results and limits for each G01 finding. Local commit `27557e9` passed 65 backend cases and 15 Chromium cases on Windows. No deployment or public reopening. The original audit columns and counts below are preserved.
@@ -45,8 +49,8 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| SEC-02 | High | Invite checks do not establish membership | 140 | code inspection | Cover failed signup, confirmation, direct signup, concurrent last use, repeated claim, expired code and both deployment profiles. | Open | — |
-| SEC-04 | Medium | Rate controls disagree about client identity | 168 | code inspection | Test trusted and untrusted metadata, shared proxy clients, expiry, memory bounds, preflights and 429 visibility without live traffic. | Open | — |
+| SEC-02 | High | Invite checks do not establish membership | 140 | code inspection | Cover failed signup, confirmation, direct signup, concurrent last use, repeated claim, expired code and both deployment profiles. | Verified | [Authenticated idempotent claim, BEGIN IMMEDIATE atomic consumption, expiry/exhaustion](../SCHOLARFORGE_R2_REPORT.md#sec-02) · R2 |
+| SEC-04 | Medium | Rate controls disagree about client identity | 168 | code inspection | Test trusted and untrusted metadata, shared proxy clients, expiry, memory bounds, preflights and 429 visibility without live traffic. | Verified | [Trusted proxy CIDR boundary, bounded Window, Retry-After, browser 429](../SCHOLARFORGE_R2_REPORT.md#sec-04) · R2 |
 
 ## G03 · Availability and read recovery
 
@@ -54,9 +58,9 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| OPS-06 | Medium | Deployment profiles and readiness signals disagree | 808 | code inspection | Smoke each profile with missing and valid auth, provider unavailable, changed URL, denied origin, failed storage and public version reporting. | Open | — |
-| UI-09 | Medium | Failed reads resemble empty libraries or endless loading | 338 | code inspection | Inject 401, 403, timeout, malformed response and recovery. Assert no empty or busy state after failure. | Open | — |
-| UI-10 | Medium | Requests and polling have no bounded recovery | 352 | code inspection | Simulate a 60-second wake, offline and online events, slow uploads, reordered responses, 429 and navigation away. | Open | — |
+| OPS-06 | Medium | Deployment profiles and readiness signals disagree | 808 | code inspection | Smoke each profile with missing and valid auth, provider unavailable, changed URL, denied origin, failed storage and public version reporting. | Verified | [Centralized /api/v1/status storage/mode probe and same-origin config](../SCHOLARFORGE_R2_REPORT.md#ops-06) · R2 |
+| UI-09 | Medium | Failed reads resemble empty libraries or endless loading | 338 | code inspection | Inject 401, 403, timeout, malformed response and recovery. Assert no empty or busy state after failure. | Verified | [Error + Retry states on libraries, dashboard, and AuthenticatedImage](../SCHOLARFORGE_R2_REPORT.md#ui-09) · R2 |
+| UI-10 | Medium | Requests and polling have no bounded recovery | 352 | code inspection | Simulate a 60-second wake, offline and online events, slow uploads, reordered responses, 429 and navigation away. | Verified | [Auto cold-start recovery, sequential polling, route cancellation](../SCHOLARFORGE_R2_REPORT.md#ui-10) · R2 |
 
 ## G04 · Untrusted files and render boundaries
 

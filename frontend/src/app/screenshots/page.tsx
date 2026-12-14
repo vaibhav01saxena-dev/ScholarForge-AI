@@ -47,6 +47,8 @@ export default function ScreenshotsPage() {
   const [uploadProgress, setUploadProgress] = React.useState<number | null>(null);
   const [saving, setSaving] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
+  const [loadFailed, setLoadFailed] = React.useState(false);
+  const [reloadTick, setReloadTick] = React.useState(0);
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
@@ -69,14 +71,16 @@ export default function ScreenshotsPage() {
       .then((data) => {
         if (!active) return;
         setScreenshots(data);
+        setErrorMsg(null);
         if (data.length > 0) selectShot(data[0]);
       })
       .catch((err) => {
         if (!active) return;
+        setLoadFailed(true);
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : "Unable to connect to FastAPI backend on port 8001."
+            : "Unable to load screenshots."
         );
       })
       .finally(() => {
@@ -85,7 +89,7 @@ export default function ScreenshotsPage() {
     return () => {
       active = false;
     };
-  }, [selectShot]);
+  }, [selectShot, reloadTick]);
 
   const filteredShots = React.useMemo(() => {
     return screenshots.filter((s) => {
@@ -332,6 +336,13 @@ export default function ScreenshotsPage() {
         <div className="flex items-center justify-center rounded-md border border-border bg-card py-12 text-xs text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           Loading screenshots...
+        </div>
+      ) : loadFailed ? (
+        <div role="alert" className="flex flex-col items-center justify-center gap-3 rounded-md border border-border bg-card py-12 text-xs text-muted-foreground">
+          <span>{errorMsg || "Unable to load screenshots."}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => { setLoading(true); setLoadFailed(false); setReloadTick((n) => n + 1); }}>
+            Retry
+          </Button>
         </div>
       ) : filteredShots.length === 0 ? (
         <EmptyState

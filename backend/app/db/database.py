@@ -271,6 +271,10 @@ def init_db(db_path: Path | None = None) -> None:
             """
         )
 
+        invite_columns = {row[1] for row in conn.execute("PRAGMA table_info(invite_codes)")}
+        if "expires_at" not in invite_columns:
+            conn.execute("ALTER TABLE invite_codes ADD COLUMN expires_at TEXT")
+
         # Safe additive migration for existing SQLite databases missing user_id
         for tbl in (
             "reference_documents",

@@ -102,7 +102,7 @@ async def get_current_user(request: Request) -> AuthUser:
     if mode == "local" or scheme.lower() != "bearer" or not token.strip():
         raise rejected()
     user = await _verify(token.strip(), mode)
-    if (mode == "supabase" and settings.invite_only_signup and settings.enforce_invite_allowlist
+    if (settings.invite_required
             and request.url.path != "/api/v1/auth/claim-invite"):
         with get_db() as conn:
             row = conn.execute("SELECT 1 FROM approved_users WHERE user_id = ?", (user.id,)).fetchone()

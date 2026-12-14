@@ -33,6 +33,11 @@ def prod_client(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "invite_only_signup", True)
     ensure_storage_dirs(tmp_path)
     init_db(tmp_path / "scholarforge.db")
+    # Fixture accounts already admitted to this private beta. Direct signup stays unapproved.
+    from app.db.database import get_db
+    with get_db() as conn:
+        conn.executemany("INSERT INTO approved_users(user_id,created_at) VALUES (?,datetime('now'))",
+                         [(uid,) for uid in ("user-a", "user-b", "quota-user", "store-u")])
     with TestClient(app) as test_client:
         yield test_client
 

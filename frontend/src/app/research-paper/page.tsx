@@ -128,21 +128,50 @@ export default function ResearchPaperPage() {
     };
   }, [activeProjectId, syncDraftState]);
 
+  const activeSectionIdRef = React.useRef<string | null>(activeSectionId);
   React.useEffect(() => {
-    if (!draft || draft.status !== "generating") return;
-    const timer = setInterval(() => {
-      getPaperDraft(draft.id)
-        .then((updated) => {
-          setDraft(updated);
-          if (activeSectionId) {
-            const sec = updated.sections.find((s) => s.id === activeSectionId);
-            if (sec) setSectionMarkdown(sec.content_markdown);
-          }
-        })
-        .catch(() => {});
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [draft, activeSectionId]);
+    activeSectionIdRef.current = activeSectionId;
+  }, [activeSectionId]);
+
+  // Poll sequentially while draft is actively generating (never overlapping)
+  React.useEffect(() => {
+    const draftId = draft?.id;
+    const draftStatus = draft?.status;
+    if (!draftId || draftStatus !== "generating") return;
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const poll = async () => {
+      try {
+        const updated = await getPaperDraft(draftId);
+        if (cancelled) return;
+        setDraft(updated);
+        const curSectionId = activeSectionIdRef.current;
+        if (curSectionId) {
+          const sec = updated.sections.find((s) => s.id === curSectionId);
+          if (sec) setSectionMarkdown(sec.content_markdown);
+        }
+        if (updated.status === "generating" && !cancelled) {
+          timerId = window.setTimeout(poll, 1500);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setErrorMsg(
+            err instanceof Error
+              ? err.message
+              : "Lost connection while checking generation progress."
+          );
+          timerId = window.setTimeout(poll, 4000);
+        }
+      }
+    };
+
+    timerId = window.setTimeout(poll, 1500);
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [draft?.id, draft?.status]);
 
   const activeSection: PaperSectionRecord | null = React.useMemo(
     () => draft?.sections.find((s) => s.id === activeSectionId) ?? null,

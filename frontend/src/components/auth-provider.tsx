@@ -9,6 +9,7 @@ import {
   createDemoSession, getAuthConfig, logoutDemo, validateInviteCode, verifySession,
   type AuthConfigResponse,
 } from "@/lib/api";
+import { connect, disconnect, serviceState, serviceText, subscribeService, waitForService } from "@/lib/connection";
 import { LoginPanel } from "./login-panel";
 
 type Mode = AuthConfigResponse["mode"];
@@ -36,6 +37,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [attempt, setAttempt] = React.useState(0);
   const version = React.useRef(0);
   const timer = React.useRef<number | undefined>(undefined);
+  const wasServiceDown = React.useRef(serviceState() !== "ready");
   const pathname = usePathname();
 
   // All asynchronous decisions belong to one epoch. Never install a late session.
@@ -84,11 +86,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [lock]);
 
   React.useEffect(() => {
+    connect(true);
+    const onOnline = () => connect();
+    const onOffline = () => disconnect();
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+    };
+  }, []);
+
+  React.useEffect(() => {
     const epoch = begin();
+    const initAbort = new AbortController();
     let stop: (() => void) | undefined;
     let disposed = false;
     async function initialize() {
       try {
+        await waitForService(initAbort.signal);
+        if (epoch !== version.current) return;
         const config = await getAuthConfig();
         if (epoch !== version.current) return;
         const { mode } = config;
@@ -125,12 +142,32 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           stop = () => data.subscription.unsubscribe();
         } else throw new AuthError(0);
       } catch {
-        if (epoch === version.current) setState(prev => ({ ...prev, status: "offline" }));
+        if (epoch === version.current && !initAbort.signal.aborted) {
+          const svc = serviceState();
+          setState(prev => ({
+            ...prev,
+            status: "offline",
+            message: svc !== "ready" ? serviceText[svc] : undefined,
+          }));
+        }
       }
     }
+    const unsubSvc = subscribeService(() => {
+      if (epoch !== version.current) return;
+      const svc = serviceState();
+      if (svc === "starting" || svc === "offline" || svc === "unavailable" || svc === "configuration") {
+        wasServiceDown.current = true;
+      } else if (svc === "ready" && wasServiceDown.current) {
+        wasServiceDown.current = false;
+        setState(prev => (prev.status === "offline" ? { ...prev, status: "loading", message: undefined } : prev));
+        setAttempt(n => n + 1);
+      }
+    });
     void initialize();
     return () => {
       disposed = true;
+      initAbort.abort();
+      unsubSvc();
       stop?.();
       begin();
     };
@@ -138,7 +175,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const retry = () => {
     begin();
-    setState(prev => ({ ...prev, status: "loading" }));
+    setState(prev => ({ ...prev, status: "loading", message: undefined }));
+    if (serviceState() !== "ready") connect(true);
     setAttempt(n => n + 1);
   };
 
@@ -168,7 +206,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const signUp = async (email: string, password: string, invite: string) => {
-    await validateInviteCode(invite, true);
+    await validateInviteCode(invite);
     const result = await getSupabaseClient()?.auth.signUp({ email, password });
     if (!result || result.error) throw new Error("Unable to register. Check your details.");
   };

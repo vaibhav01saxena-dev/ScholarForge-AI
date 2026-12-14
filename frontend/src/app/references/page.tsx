@@ -50,7 +50,7 @@ function ReferencePdfPreview({
   refId: string;
   filename: string;
 }) {
-  const { blobUrl, loading } = useAuthenticatedBlobUrl(
+  const { blobUrl, loading, error, retry } = useAuthenticatedBlobUrl(
     getReferenceFilePath(refId)
   );
   if (loading) {
@@ -60,10 +60,13 @@ function ReferencePdfPreview({
       </div>
     );
   }
-  if (!blobUrl) {
+  if (error || !blobUrl) {
     return (
-      <div className="flex h-[520px] items-center justify-center text-xs text-muted-foreground">
-        Unable to load PDF preview.
+      <div role="alert" className="flex h-[520px] flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+        <span>Unable to load PDF preview.</span>
+        <Button type="button" variant="outline" size="sm" onClick={retry}>
+          Retry
+        </Button>
       </div>
     );
   }
@@ -84,6 +87,8 @@ export default function ReferencesPage() {
   const [search, setSearch] = React.useState("");
   const [uploadScope, setUploadScope] = React.useState<WorkspaceScope>("shared");
   const [loading, setLoading] = React.useState(true);
+  const [loadFailed, setLoadFailed] = React.useState(false);
+  const [reloadTick, setReloadTick] = React.useState(0);
   const [uploadProgress, setUploadProgress] = React.useState<number | null>(null);
   const [processing, setProcessing] = React.useState(false);
   const [savingStructure, setSavingStructure] = React.useState(false);
@@ -109,16 +114,18 @@ export default function ReferencesPage() {
       .then((data) => {
         if (!active) return;
         setReferences(data);
+        setErrorMsg(null);
         if (data.length > 0) {
           selectReference(data[0]);
         }
       })
       .catch((err) => {
         if (!active) return;
+        setLoadFailed(true);
         setErrorMsg(
           err instanceof Error
             ? err.message
-            : "Unable to connect to FastAPI backend on port 8000."
+            : "Unable to load references."
         );
       })
       .finally(() => {
@@ -127,7 +134,7 @@ export default function ReferencesPage() {
     return () => {
       active = false;
     };
-  }, [selectReference]);
+  }, [selectReference, reloadTick]);
 
   const selectedRef = React.useMemo(
     () => references.find((r) => r.id === selectedId) ?? null,
@@ -339,6 +346,13 @@ export default function ReferencesPage() {
         <div className="flex items-center justify-center rounded-md border border-border bg-card py-12 text-xs text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           Loading reference library...
+        </div>
+      ) : loadFailed ? (
+        <div role="alert" className="flex flex-col items-center justify-center gap-3 rounded-md border border-border bg-card py-12 text-xs text-muted-foreground">
+          <span>{errorMsg || "Unable to load reference library."}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => { setLoading(true); setLoadFailed(false); setReloadTick((n) => n + 1); }}>
+            Retry
+          </Button>
         </div>
       ) : filteredRefs.length === 0 ? (
         <EmptyState

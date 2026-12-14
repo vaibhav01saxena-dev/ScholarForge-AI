@@ -34,6 +34,8 @@ export default function DocumentsPage() {
   );
   const [query, setQuery] = React.useState("");
   const [loading, setLoading] = React.useState(true);
+  const [loadFailed, setLoadFailed] = React.useState(false);
+  const [reloadTick, setReloadTick] = React.useState(0);
   const [renamingId, setRenamingId] = React.useState<string | null>(null);
   const [renameText, setRenameText] = React.useState("");
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
@@ -43,10 +45,14 @@ export default function DocumentsPage() {
     let active = true;
     listSavedDocuments()
       .then((rows) => {
-        if (active) setDocs(rows);
+        if (active) {
+          setDocs(rows);
+          setErrorMsg(null);
+        }
       })
       .catch((err) => {
         if (active) {
+          setLoadFailed(true);
           setErrorMsg(
             err instanceof Error
               ? err.message
@@ -60,7 +66,7 @@ export default function DocumentsPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [reloadTick]);
 
   const filtered = React.useMemo(() => {
     return docs.filter((d) => {
@@ -184,6 +190,13 @@ export default function DocumentsPage() {
         <div className="flex items-center justify-center rounded-md border border-border bg-card py-12 text-xs text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" />
           Loading saved documents...
+        </div>
+      ) : loadFailed ? (
+        <div role="alert" className="flex flex-col items-center justify-center gap-3 rounded-md border border-border bg-card py-12 text-xs text-muted-foreground">
+          <span>{errorMsg || "Unable to load saved documents."}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => { setLoading(true); setLoadFailed(false); setReloadTick((n) => n + 1); }}>
+            Retry
+          </Button>
         </div>
       ) : filtered.length === 0 ? (
         <EmptyState

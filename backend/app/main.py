@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import router as api_router
 from app.core.config import settings
-from app.core.rate_limit import RateLimitMiddleware
+from app.core.rate_limit import RateLimitMiddleware, trusted_networks
 from app.db.database import ensure_storage_dirs, init_db
 
 
@@ -13,6 +13,9 @@ from app.db.database import ensure_storage_dirs, init_db
 async def lifespan(_: FastAPI):
     # Refuse invalid auth profiles before opening or recovering any data.
     _ = settings.auth_mode
+    trusted_networks(settings.trusted_proxy_cidrs)
+    if "*" in settings.cors_origin_list:
+        raise RuntimeError("Configure explicit browser origins.")
     ensure_storage_dirs()
     init_db()
     yield
@@ -26,14 +29,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(RateLimitMiddleware, max_requests=180, window_seconds=60)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origin_list,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["Retry-After", "X-Request-ID", "Server-Timing"],
 )
-app.add_middleware(RateLimitMiddleware, max_requests=180, window_seconds=60)
 
 
 @app.get("/health")

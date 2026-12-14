@@ -118,22 +118,50 @@ export default function ProjectReportPage() {
     };
   }, [activeProjectId, syncDraftState]);
 
-  // Poll while draft is actively generating
+  const activeChapterIdRef = React.useRef<string | null>(activeChapterId);
   React.useEffect(() => {
-    if (!draft || draft.status !== "generating") return;
-    const timer = setInterval(() => {
-      getReportDraft(draft.id)
-        .then((updated) => {
-          setDraft(updated);
-          if (activeChapterId) {
-            const ch = updated.chapters.find((c) => c.id === activeChapterId);
-            if (ch) setChapterMarkdown(ch.content_markdown);
-          }
-        })
-        .catch(() => {});
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [draft, activeChapterId]);
+    activeChapterIdRef.current = activeChapterId;
+  }, [activeChapterId]);
+
+  // Poll sequentially while draft is actively generating (never overlapping)
+  React.useEffect(() => {
+    const draftId = draft?.id;
+    const draftStatus = draft?.status;
+    if (!draftId || draftStatus !== "generating") return;
+    let cancelled = false;
+    let timerId: number | undefined;
+
+    const poll = async () => {
+      try {
+        const updated = await getReportDraft(draftId);
+        if (cancelled) return;
+        setDraft(updated);
+        const curChapterId = activeChapterIdRef.current;
+        if (curChapterId) {
+          const ch = updated.chapters.find((c) => c.id === curChapterId);
+          if (ch) setChapterMarkdown(ch.content_markdown);
+        }
+        if (updated.status === "generating" && !cancelled) {
+          timerId = window.setTimeout(poll, 1500);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setErrorMsg(
+            err instanceof Error
+              ? err.message
+              : "Lost connection while checking generation progress."
+          );
+          timerId = window.setTimeout(poll, 4000);
+        }
+      }
+    };
+
+    timerId = window.setTimeout(poll, 1500);
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
+  }, [draft?.id, draft?.status]);
 
   const activeChapter: ReportChapterRecord | null = React.useMemo(
     () => draft?.chapters.find((c) => c.id === activeChapterId) ?? null,

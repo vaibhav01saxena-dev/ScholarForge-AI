@@ -1,4 +1,12 @@
-from fastapi import APIRouter
+from contextlib import closing
+import re
+import sqlite3
+import tempfile
+
+from fastapi import APIRouter, HTTPException
+
+from app.core.config import settings
+from app.services.llm_service import get_ai_status
 
 from app.api.auth_usage import router as auth_usage_router
 from app.api.citations import router as citations_router
@@ -26,24 +34,31 @@ router.include_router(exports_router)
 
 @router.get("/status")
 def get_platform_status() -> dict[str, object]:
-    """Return foundation status and module availability."""
+    """Workspace readiness. Optional AI configuration is not a live provider probe."""
+    try:
+        mode = settings.auth_mode
+        with closing(sqlite3.connect(settings.db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=1)) as db:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                for table in ("projects", "demo_sessions", "approved_users", "invite_codes"):
+                    db.execute(f"SELECT 1 FROM {table} LIMIT 1")
+            finally:
+                db.rollback()
+        for directory in (settings.uploads_dir, settings.data_dir / "exports"):
+            with tempfile.TemporaryFile(dir=directory) as probe:
+                probe.write(b"ok")
+                probe.flush()
+    except (sqlite3.Error, OSError, RuntimeError):
+        raise HTTPException(503, "Workspace storage or configuration unavailable.",
+                            headers={"Retry-After": "3"}) from None
+    providers = get_ai_status()
+    configured = any(providers[p]["configured"] for p in ("gemini", "openai"))
+    revision = settings.build_revision.strip()
     return {
-        "platform": "ScholarForge AI",
-        "phase": "reference_and_project_foundation",
-        "modules": {
-            "project_report": {
-                "name": "Project Report Generator",
-                "status": "workspace_and_persistence_ready",
-                "ai_enabled": False,
-            },
-            "research_paper": {
-                "name": "Research Paper Generator",
-                "status": "workspace_and_persistence_ready",
-                "ai_enabled": False,
-            },
-        },
-        "storage": {
-            "database": "sqlite",
-            "migration_target": "supabase",
-        },
+        "platform": "ScholarForge AI", "ready": True, "version": settings.app_version,
+        "revision": revision if re.fullmatch(r"[0-9a-fA-F]{7,64}", revision) else None,
+        "auth_mode": mode,
+        "storage": {"database": "sqlite", "ready": True},
+        "modules": {k: {"status": "ready", "ai_enabled": configured}
+                    for k in ("project_report", "research_paper")},
     }

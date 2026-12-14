@@ -206,28 +206,44 @@ def get_user_usage_summary(user_id: str) -> dict[str, int]:
     }
 
 
-def validate_and_consume_invite(code: str, consume: bool = False) -> bool:
-    if not settings.invite_only_signup:
-        return True
-    clean = code.strip()
-    if not clean:
-        return False
+def _available_invite(conn, code: str) -> bool:
+    # A database record (including inactive or exhausted) always takes precedence.
+    row = conn.execute("""
+        SELECT active = 1 AND uses_count < max_uses AND
+               (expires_at IS NULL OR julianday(expires_at) > julianday('now')) AS valid
+        FROM invite_codes WHERE code = ?
+    """, (code,)).fetchone()
+    if row:
+        return bool(row["valid"])
+    return bool(code) and code in {item.strip() for item in settings.beta_invite_codes.split(",")}
 
-    env_codes = {
-        c.strip() for c in settings.beta_invite_codes.split(",") if c.strip()
-    }
-    if clean in env_codes:
-        return True
 
+def invite_available(code: str) -> bool:
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM invite_codes WHERE code = ? AND active = 1", (clean,)
-        ).fetchone()
-        if not row or row["uses_count"] >= row["max_uses"]:
-            return False
-        if consume:
-            conn.execute(
-                "UPDATE invite_codes SET uses_count = uses_count + 1 WHERE code = ?",
-                (clean,),
-            )
-    return True
+        return _available_invite(conn, code.strip())
+
+
+def claim_membership(user_id: str, email: str, code: str) -> None:
+    code = code.strip()
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM approved_users WHERE user_id = ?", (user_id,)).fetchone():
+            return
+        if not code or not _available_invite(conn, code):
+            raise HTTPException(403, "Invitation unavailable.")
+        # Environment-only codes acquire a persistent, single-use ledger on first claim.
+        conn.execute("""
+            INSERT OR IGNORE INTO invite_codes(code, max_uses, created_at)
+            VALUES (?, 1, datetime('now'))
+        """, (code,))
+        changed = conn.execute("""
+            UPDATE invite_codes SET uses_count = uses_count + 1
+            WHERE code = ? AND active = 1 AND uses_count < max_uses
+              AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
+        """, (code,))
+        if changed.rowcount != 1:
+            raise HTTPException(403, "Invitation unavailable.")
+        conn.execute("""
+            INSERT INTO approved_users(user_id, email, invite_code, created_at)
+            VALUES (?, ?, ?, datetime('now'))
+        """, (user_id, email, code))

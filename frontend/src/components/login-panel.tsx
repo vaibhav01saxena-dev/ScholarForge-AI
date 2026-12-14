@@ -3,9 +3,11 @@
 import * as React from "react";
 import { useAuth } from "@/components/auth-provider";
 import { Kicker } from "@/components/ui";
+import { serviceState, serviceText, subscribeService } from "@/lib/connection";
 
 export function LoginPanel() {
   const { mode: profile, status, message, retry, signIn, signUp, signOut, user } = useAuth();
+  const svc = React.useSyncExternalStore(subscribeService, serviceState, () => "connecting" as const);
   const [mode, setMode] = React.useState<"signin" | "signup">("signin");
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
@@ -45,8 +47,8 @@ export function LoginPanel() {
             {mode === "signin" ? "Sign in" : "Create account"}
           </h1>
           <p className="mt-1.5 text-xs text-dim" role="status">
-            {status === "loading" ? "Connecting to ScholarForge… This may take a minute."
-              : status === "offline" ? "Can’t connect to the sign-in service. Check your connection and try again."
+            {status === "loading" ? (svc !== "ready" ? serviceText[svc] : "Connecting to ScholarForge… This may take a minute.")
+              : status === "offline" ? (svc !== "ready" ? serviceText[svc] : (message || "Can’t connect to the sign-in service. Check your connection and try again."))
               : message || (demo ? "Use sample data only. This temporary workspace can reset at any time."
                 : "Access your academic manuscripts, citations, and exports.")}
           </p>

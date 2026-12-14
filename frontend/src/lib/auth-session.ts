@@ -16,11 +16,11 @@ export function requireAccess(): Access {
 }
 
 export function checkAccess(access: Access, status: number) {
-  if (access !== active) throw new Error("The session has changed. Check your work before continuing.");
+  if (access !== active) throw new AuthError(401);
   if (status === 401) {
     active = null;
     access.rejected();
-    throw new Error("Please sign in again. Check your work before trying again.");
+    throw new AuthError(401);
   }
   if (status === 403) throw new Error("You don’t have permission for this action.");
 }

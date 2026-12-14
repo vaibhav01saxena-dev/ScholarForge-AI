@@ -6,7 +6,6 @@ import { useAuth } from "@/components/auth-provider";
 import { DocCover } from "@/components/doc-art";
 import { Kicker, Progress } from "@/components/ui";
 import {
-  checkBackendHealth,
   listReferences,
   listSavedDocuments,
   listScreenshots,
@@ -48,21 +47,13 @@ export default function DashboardPage() {
   const [shotCount, setShotCount] = React.useState<number>(0);
   const [loading, setLoading] = React.useState(true);
   const [fetchError, setFetchError] = React.useState<string | null>(null);
+  const [reloadTick, setReloadTick] = React.useState(0);
 
   React.useEffect(() => {
     let active = true;
     async function load() {
       setLoading(true);
       setFetchError(null);
-      const healthy = await checkBackendHealth();
-      if (!active) return;
-      if (!healthy) {
-        setFetchError(
-          "Unable to reach the ScholarForge backend service. Verify the API server is running and CORS/API URL settings match."
-        );
-        setLoading(false);
-        return;
-      }
       try {
         const [docs, refs, shots] = await Promise.all([
           listSavedDocuments(),
@@ -89,7 +80,7 @@ export default function DashboardPage() {
     return () => {
       active = false;
     };
-  }, [user]);
+  }, [user, reloadTick]);
 
   const heroDoc = recentDocs[0] ?? null;
   const heroPct =
@@ -122,14 +113,21 @@ export default function DashboardPage() {
       {fetchError ? (
         <div
           role="alert"
-          className="card p-4 text-xs"
+          className="card flex flex-wrap items-center justify-between gap-3 p-4 text-xs"
           style={{
             borderColor: "var(--warn)",
             background: "rgba(230, 100, 60, 0.08)",
             color: "var(--warn)",
           }}
         >
-          {fetchError}
+          <span>{fetchError}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-outline"
+            onClick={() => setReloadTick((n) => n + 1)}
+          >
+            Retry
+          </button>
         </div>
       ) : null}
 

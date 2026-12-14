@@ -1,4 +1,3 @@
-from collections import defaultdict, deque
 import hashlib
 import secrets
 import hmac
@@ -9,11 +8,13 @@ import jwt
 from pydantic import BaseModel, Field
 
 from app.core.auth import AuthUser, DEMO_AUDIENCE, DEMO_ISSUER, auth_mode_for, get_current_user
+from app.core.rate_limit import demo_attempts as _DEMO_ATTEMPTS  # shared test reset handle
 from app.db.database import get_db
 from app.core.config import settings
 from app.services.usage_limits import (
     get_user_usage_summary,
-    validate_and_consume_invite,
+    claim_membership,
+    invite_available,
 )
 
 router = APIRouter(tags=["auth-usage"])
@@ -21,7 +22,7 @@ router = APIRouter(tags=["auth-usage"])
 
 class InviteCheckRequest(BaseModel):
     code: str = Field(default="", max_length=100)
-    consume: bool = False
+
 
 
 class DemoSessionRequest(BaseModel):
@@ -36,32 +37,14 @@ def get_auth_config(request: Request) -> dict[str, object]:
         "mode": mode,
         "supabase_configured": mode == "supabase",
         "dev_bypass_active": mode == "local",
-        "invite_only": settings.invite_only_signup,
+        "invite_only": settings.invite_required,
         "demo_access_enabled": mode == "demo",
     }
-
-
-_DEMO_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
-_DEMO_WINDOW_S = 60.0
-_DEMO_MAX_ATTEMPTS = 10
 
 
 @router.post("/auth/demo-session")
 def create_demo_session(payload: DemoSessionRequest, request: Request) -> dict[str, str]:
     """Issue a short-lived HS256 JWT when a valid DEMO_ACCESS_CODE is provided."""
-    xff = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    client_ip = xff or (request.client.host if request.client else "unknown")
-    now_m = time.monotonic()
-    bucket = _DEMO_ATTEMPTS[client_ip]
-    while bucket and bucket[0] < now_m - _DEMO_WINDOW_S:
-        bucket.popleft()
-    if len(bucket) >= _DEMO_MAX_ATTEMPTS:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Too many passcode attempts. Please wait a minute and try again.",
-        )
-    bucket.append(now_m)
-
     expected = settings.demo_access_code.strip()
     secret = settings.demo_jwt_secret.strip()
     if auth_mode_for(request) != "demo":
@@ -121,12 +104,8 @@ def get_me(user: AuthUser = Depends(get_current_user)) -> dict[str, object]:
 
 @router.post("/auth/validate-invite")
 def validate_invite(payload: InviteCheckRequest) -> dict[str, bool]:
-    valid = validate_and_consume_invite(payload.code, consume=payload.consume)
-    if not valid:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid or exhausted beta invite code.",
-        )
+    if not settings.invite_required or not invite_available(payload.code):
+        raise HTTPException(403, "Invitation unavailable.")
     return {"valid": True}
 
 
@@ -135,29 +114,9 @@ def claim_invite(
     payload: InviteCheckRequest,
     user: AuthUser = Depends(get_current_user),
 ) -> dict[str, bool]:
-    """Bind a valid beta invite code to an authenticated Supabase user ID."""
-    from datetime import datetime, timezone
-    from app.db.database import get_db
-
-    valid = validate_and_consume_invite(payload.code, consume=True)
-    if not valid:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid or exhausted beta invite code.",
-        )
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT OR IGNORE INTO approved_users (user_id, email, invite_code, created_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                user.id,
-                user.email,
-                payload.code.strip(),
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
+    if not settings.invite_required:
+        raise HTTPException(403, "Invitations are not enabled.")
+    claim_membership(user.id, user.email, payload.code)
     return {"approved": True}
 
 
