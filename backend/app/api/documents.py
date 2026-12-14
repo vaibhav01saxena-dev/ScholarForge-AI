@@ -271,15 +271,17 @@ def duplicate_saved_document(
                 INSERT INTO paper_drafts (
                     id, user_id, project_id, title, revision, status, venue_format, citation_style,
                     research_questions, datasets, experimental_methodology, user_results,
-                    keywords, ai_disclosure, missing_info_json, total_prompt_tokens,
-                    total_completion_tokens, cancel_requested, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                    keywords, ai_disclosure, missing_info_json, citation_snapshot_json,
+                    total_prompt_tokens, total_completion_tokens, cancel_requested, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     new_draft_id, user.id, d["project_id"], copy_title, copy_status, d["venue_format"],
                     d["citation_style"], d["research_questions"], d["datasets"],
                     d["experimental_methodology"], d["user_results"], d["keywords"],
-                    d["ai_disclosure"], d["missing_info_json"], d["total_prompt_tokens"],
+                    d["ai_disclosure"], d["missing_info_json"],
+                    d["citation_snapshot_json"] if "citation_snapshot_json" in d.keys() else "{}",
+                    d["total_prompt_tokens"],
                     d["total_completion_tokens"], now, now,
                 ),
             )

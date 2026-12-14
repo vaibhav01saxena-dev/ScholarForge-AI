@@ -252,6 +252,10 @@ class ExportBundle:
     warnings: list[str]
     unsupported_notes: list[str]
     unresolved_flags: int
+    validation_stale: bool = False
+    structural_validation_passed: bool = True
+    evidence_requires_review: bool = False
+    withdrawn_citations: list[str] = field(default_factory=list)
 
 
 _ALLOWED_HTML_TAGS = {
@@ -1091,6 +1095,28 @@ async def build_export_bundle(
         )
 
     cit_dicts = [dict(c) for c in cit_rows]
+    withdrawn_citations: list[str] = []
+    validation_stale = False
+    if workspace_type == "research_paper":
+        from app.services.paper_generator import resolve_draft_citation_slots
+
+        slot_to_entry, _ = resolve_draft_citation_slots(draft_id, cit_dicts)
+        id_to_cit = {str(c["id"]): c for c in cit_dicts if c.get("id")}
+        idx_to_id = {
+            slot: str(entry["id"])
+            for slot, entry in slot_to_entry.items()
+            if entry.get("resolution_status") == "approved" and entry.get("id")
+        }
+        withdrawn_by_slot = {
+            slot: entry
+            for slot, entry in slot_to_entry.items()
+            if entry.get("resolution_status") == "withdrawn"
+        }
+    else:
+        id_to_cit = {str(c["id"]): c for c in cit_dicts if c.get("id")}
+        idx_to_id = {idx: str(c["id"]) for idx, c in enumerate(cit_dicts, start=1) if c.get("id")}
+        withdrawn_by_slot = {}
+
     bib_entries = [
         format_bibliography_entry(idx, c, citation_style)
         for idx, c in enumerate(cit_dicts, start=1)
@@ -1101,9 +1127,7 @@ async def build_export_bundle(
     ]
 
     # Normalize IEEE citation numbering by first appearance while preserving stable source IDs
-    if citation_style == "ieee" and cit_dicts:
-        id_to_cit = {str(c["id"]): c for c in cit_dicts if c.get("id")}
-        idx_to_id = {idx: str(c["id"]) for idx, c in enumerate(cit_dicts, start=1) if c.get("id")}
+    if citation_style == "ieee" and (cit_dicts or withdrawn_by_slot):
         cit_token_re = re.compile(
             r"\[(?:SRC:)?(cit_[A-Za-z0-9_]+)\]|\[(\d+(?:\s*,\s*\d+)*)\]"
         )
@@ -1117,12 +1141,22 @@ async def build_export_bundle(
                     sid = m.group(1)
                     if sid in id_to_cit and sid not in seen_source_ids:
                         seen_source_ids.append(sid)
+                    elif sid not in id_to_cit:
+                        msg = f"Citation [{sid}] refers to a removed or unapproved source."
+                        if msg not in withdrawn_citations:
+                            withdrawn_citations.append(msg)
                 elif m.group(2):
                     for part in m.group(2).split(","):
                         num = int(part.strip())
-                        sid = idx_to_id.get(num)
-                        if sid and sid not in seen_source_ids:
-                            seen_source_ids.append(sid)
+                        if num in withdrawn_by_slot:
+                            title = withdrawn_by_slot[num].get("title", "Removed source")
+                            msg = f"Citation [{num}] refers to removed/unapproved source '{title}'."
+                            if msg not in withdrawn_citations:
+                                withdrawn_citations.append(msg)
+                        else:
+                            sid = idx_to_id.get(num)
+                            if sid and sid not in seen_source_ids:
+                                seen_source_ids.append(sid)
 
         for c in cit_dicts:
             sid = str(c.get("id") or "")
@@ -1134,15 +1168,19 @@ async def build_export_bundle(
         def _replace_cit_token(m: re.Match) -> str:
             if m.group(1):
                 sid = m.group(1)
-                return f"[{sid_to_new[sid]}]" if sid in sid_to_new else m.group(0)
+                return f"[{sid_to_new[sid]}]" if sid in sid_to_new else f"[UNRESOLVED: {sid}]"
             nums_raw = [int(p.strip()) for p in m.group(2).split(",")]
             mapped: list[str] = []
             for num in nums_raw:
-                sid = idx_to_id.get(num)
-                if sid and sid in sid_to_new:
-                    mapped.append(str(sid_to_new[sid]))
+                if num in withdrawn_by_slot:
+                    title = withdrawn_by_slot[num].get("title", "Removed source")
+                    mapped.append(f"UNRESOLVED:{title[:32]}")
                 else:
-                    mapped.append(str(num))
+                    sid = idx_to_id.get(num)
+                    if sid and sid in sid_to_new:
+                        mapped.append(str(sid_to_new[sid]))
+                    else:
+                        mapped.append(str(num))
             return f"[{', '.join(mapped)}]"
 
         for sec in sections:
@@ -1162,6 +1200,52 @@ async def build_export_bundle(
         for sec in sections:
             if sec.section_key == "references":
                 sec.content_markdown = "\n\n".join(bib_entries)
+
+    if withdrawn_citations:
+        warnings.extend(withdrawn_citations)
+
+    if workspace_type == "research_paper":
+        last_digest = draft["last_validated_digest"] if "last_validated_digest" in draft.keys() else ""
+        if last_digest:
+            from app.services.paper_validator import compute_paper_content_digest
+            from app.schemas.models import PaperDraftResponse, PaperSectionResponse
+
+            # Lightweight digest check using persisted rows
+            cur_payload = json.dumps(
+                {
+                    "draft_status": draft["status"],
+                    "citation_style": citation_style,
+                    "research_questions": draft["research_questions"],
+                    "datasets": draft["datasets"],
+                    "experimental_methodology": draft["experimental_methodology"],
+                    "user_results": draft["user_results"],
+                    "student_name": project["student_name"],
+                    "university": project["university"],
+                    "sections": [
+                        {
+                            "key": r["section_key"],
+                            "include": bool(r["include_in_paper"]),
+                            "status": r["status"],
+                            "md": r["content_markdown"] or "",
+                        }
+                        for r in raw_sections
+                    ],
+                    "citations": [
+                        {
+                            "id": c.get("id", ""),
+                            "has_full_text": bool(c.get("has_full_text")),
+                            "title": c.get("title", ""),
+                        }
+                        for c in cit_dicts
+                    ],
+                },
+                sort_keys=True,
+                ensure_ascii=True,
+            )
+            cur_digest = hashlib.sha256(cur_payload.encode("utf-8")).hexdigest()[:24]
+            if cur_digest != last_digest:
+                validation_stale = True
+                warnings.append("Manuscript content or sources changed since last validation; re-run validation.")
 
     inst = ", ".join(
         part for part in [project["department"], project["university"]] if part
@@ -1186,6 +1270,10 @@ async def build_export_bundle(
         warnings=warnings,
         unsupported_notes=unsupported_notes,
         unresolved_flags=unresolved_flags,
+        validation_stale=validation_stale,
+        structural_validation_passed=not withdrawn_citations and len(sections) > 0,
+        evidence_requires_review=unresolved_flags > 0 or bool(withdrawn_citations) or is_draft,
+        withdrawn_citations=withdrawn_citations,
     )
 
 
@@ -1195,6 +1283,11 @@ def get_export_preflight(bundle: ExportBundle) -> ExportPreflightResponse:
         warnings=bundle.warnings,
         unsupported_formatting_notes=bundle.unsupported_notes,
         unresolved_review_flags=bundle.unresolved_flags,
+        validation_stale=bundle.validation_stale,
+        structural_validation_passed=bundle.structural_validation_passed,
+        evidence_requires_review=bundle.evidence_requires_review,
+        author_review_required=True,
+        withdrawn_citations=bundle.withdrawn_citations,
     )
 
 

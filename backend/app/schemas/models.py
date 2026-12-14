@@ -280,6 +280,8 @@ class ReportChapterResponse(BaseModel):
     error_message: str
     prompt_tokens: int
     completion_tokens: int
+    safe_to_apply: bool = True
+    invariant_warnings: list[str] = Field(default_factory=list)
     revision: int = 1
     updated_at: str
 
@@ -348,6 +350,7 @@ class CitationResponse(BaseModel):
     abstract: str
     approved: bool
     has_full_text: bool
+    extraction_status: str = "metadata_only"
     citation_key: str
     created_at: str
 
@@ -404,6 +407,8 @@ class PaperSectionResponse(BaseModel):
     error_message: str
     prompt_tokens: int
     completion_tokens: int
+    safe_to_apply: bool = True
+    invariant_warnings: list[str] = Field(default_factory=list)
     revision: int = 1
     updated_at: str
 
@@ -456,6 +461,8 @@ class RefineTextResponse(BaseModel):
     model: str
     prompt_tokens: int
     completion_tokens: int
+    safe_to_apply: bool = True
+    invariant_warnings: list[str] = Field(default_factory=list)
 
 
 class QualityCheckRequest(BaseModel):
@@ -496,6 +503,11 @@ class ExportPreflightResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     unsupported_formatting_notes: list[str] = Field(default_factory=list)
     unresolved_review_flags: int = 0
+    validation_stale: bool = False
+    structural_validation_passed: bool = False
+    evidence_requires_review: bool = True
+    author_review_required: bool = True
+    withdrawn_citations: list[str] = Field(default_factory=list)
 
 
 class ValidationIssue(BaseModel):
@@ -513,6 +525,16 @@ class PaperValidationResponse(BaseModel):
     review_ready: bool
     human_review_ready: bool
     submission_ready: bool
+    generation_completed: bool = False
+    structural_validation_passed: bool = False
+    evidence_requires_review: bool = True
+    author_review_required: bool = True
+    content_digest: str = ""
+    is_stale: bool = False
+    validation_disclaimer: str = (
+        "Automated checks verify structural completeness and citation bindings only; "
+        "they do not guarantee academic acceptance, factual accuracy, or peer-review readiness."
+    )
     unresolved_review_flags: int = 0
     error_count: int
     warning_count: int

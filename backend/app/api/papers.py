@@ -42,6 +42,7 @@ from app.services.paper_generator import (
     generate_single_paper_section,
     identify_paper_missing_info,
     load_paper_context,
+    snapshot_draft_citations,
     summarize_section_deterministically,
 )
 from app.services.paper_validator import validate_paper_manuscript
@@ -144,6 +145,7 @@ async def _run_paper_loop(
     try:
         draft_data = _fetch_paper_response(draft_id, user_id)
         ctx = load_paper_context(draft_data.project_id, user_id)
+        snapshot_draft_citations(draft_id, ctx.approved_citations)
         shared_ctx = build_shared_research_context(
             ctx=ctx,
             citation_style=draft_data.citation_style,
@@ -637,6 +639,22 @@ async def regenerate_paper_section(
     attempt_id = reserve_ai_job(user.id, "research_paper", draft_id, "regenerate")
     try:
         ctx = load_paper_context(draft.project_id, user.id)
+        snapshot_draft_citations(draft_id, ctx.approved_citations)
+        shared_ctx = build_shared_research_context(
+            ctx=ctx,
+            citation_style=draft.citation_style,
+            research_questions=draft.research_questions,
+            datasets=draft.datasets,
+            experimental_methodology=draft.experimental_methodology,
+            user_results=draft.user_results,
+            keywords=draft.keywords,
+        )
+        prior_summaries = [
+            summarize_section_deterministically(s.title, s.content_markdown)
+            for s in draft.sections
+            if s.id != section_id and s.include_in_paper and s.status == "completed" and s.content_markdown.strip()
+        ]
+        prior_summaries = [s for s in prior_summaries if s]
         if target.content_markdown.strip():
             save_section_version(
                 "research_paper", draft_id, section_id, target.content_markdown, "Before regenerate", user_id=user.id
@@ -655,6 +673,8 @@ async def regenerate_paper_section(
                 user_results=draft.user_results,
                 keywords=draft.keywords,
                 provider=provider,
+                shared_ctx=shared_ctx,
+                prior_summaries=prior_summaries,
             )
         except Exception:
             release_tokens(tok_res_id)

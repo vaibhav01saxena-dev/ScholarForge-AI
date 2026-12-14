@@ -47,6 +47,56 @@ class ProjectContext:
     supporting_excerpts: list[str] = field(default_factory=list)
 
 
+def extract_supporting_doc_excerpt(file_path: Path, notes: str = "") -> tuple[str, str]:
+    """Bounded extraction for supporting documents across TXT/MD, PDF, DOCX, and images (AI-06)."""
+    ext = file_path.suffix.lower()
+    note_prefix = f"Notes: {clean_untrusted_text(notes, 200)} | " if (notes or "").strip() else ""
+    if not file_path.exists():
+        return "missing_file", f"{note_prefix}[FILE MISSING ON DISK]"
+    if ext in {".txt", ".md"}:
+        snippet = clean_untrusted_text(file_path.read_text(encoding="utf-8", errors="ignore"), max_len=800)
+        return "text_extracted", f"{note_prefix}{snippet or '[EMPTY TEXT FILE]'}"
+    if ext == ".pdf":
+        try:
+            import pymupdf
+
+            doc = pymupdf.open(file_path)
+            pages = [page.get_text("text") or "" for idx, page in enumerate(doc) if idx < 5]
+            doc.close()
+            snippet = clean_untrusted_text(" ".join(pages), max_len=800)
+            if len(snippet.strip()) < 40:
+                return "scanned_or_empty", f"{note_prefix}[SCANNED/EMPTY PDF: no extractable text; filename only]"
+            return "pdf_extracted", f"{note_prefix}{snippet}"
+        except Exception:
+            return "extraction_failed", f"{note_prefix}[PDF EXTRACTION FAILED]"
+    if ext == ".docx":
+        try:
+            from docx import Document as DocxDocument
+
+            doc = DocxDocument(file_path)
+            text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+            snippet = clean_untrusted_text(text, max_len=800)
+            return "docx_extracted", f"{note_prefix}{snippet or '[EMPTY DOCX]'}"
+        except Exception:
+            return "extraction_failed", f"{note_prefix}[DOCX EXTRACTION FAILED]"
+    if ext in {".png", ".jpg", ".jpeg"}:
+        return "image_attachment", f"{note_prefix}[IMAGE ATTACHMENT: visual content not OCR-processed]"
+    return "unsupported_format", f"{note_prefix}[UNSUPPORTED FORMAT ({ext}): content not extracted]"
+
+
+def load_supporting_doc_excerpts(project_id: str) -> list[str]:
+    with get_db() as conn:
+        sup_rows = conn.execute(
+            "SELECT original_filename, file_path, notes FROM project_supporting_docs WHERE project_id = ? ORDER BY created_at ASC",
+            (project_id,),
+        ).fetchall()
+    out: list[str] = []
+    for doc in sup_rows[:8]:
+        status_lbl, body = extract_supporting_doc_excerpt(Path(doc["file_path"]), doc["notes"] or "")
+        out.append(f"{doc['original_filename']} [{status_lbl}]: {body}")
+    return out
+
+
 def load_project_context(project_id: str, user_id: str) -> ProjectContext:
     """Load already-extracted project, reference, repo, and screenshot data from SQLite."""
     with get_db() as conn:
@@ -84,22 +134,7 @@ def load_project_context(project_id: str, user_id: str) -> ProjectContext:
             (project_id,),
         ).fetchall()
 
-        sup_rows = conn.execute(
-            "SELECT original_filename, file_path, notes FROM project_supporting_docs WHERE project_id = ?",
-            (project_id,),
-        ).fetchall()
-
-    supporting_excerpts: list[str] = []
-    for doc in sup_rows:
-        p = Path(doc["file_path"])
-        snippet = ""
-        if p.exists() and p.suffix.lower() in {".txt", ".md"}:
-            snippet = clean_untrusted_text(
-                p.read_text(encoding="utf-8", errors="ignore"), max_len=600
-            )
-        supporting_excerpts.append(
-            f"{doc['original_filename']}: {doc['notes'] or snippet or 'Attached file'}"
-        )
+    supporting_excerpts = load_supporting_doc_excerpts(project_id)
 
     return ProjectContext(
         project=dict(proj),
@@ -161,7 +196,7 @@ def build_initial_outline(ctx: ProjectContext) -> list[dict]:
 
 
 def build_grounded_mermaid(section_key: str, ctx: ProjectContext) -> str:
-    """Generate a Mermaid diagram strictly from extracted architecture, endpoints, and models."""
+    """Generate a Mermaid diagram strictly from extracted architecture, dependencies, endpoints, and models (AI-05)."""
     if section_key not in {"system_architecture", "methodology"}:
         return ""
     if not ctx.repo_analyses and not ctx.project.get("tech_stack"):
@@ -170,24 +205,60 @@ def build_grounded_mermaid(section_key: str, ctx: ProjectContext) -> str:
     repo = ctx.repo_analyses[0] if ctx.repo_analyses else {}
     endpoints = json.loads(repo.get("api_endpoints_json", "[]")) if repo else []
     models = json.loads(repo.get("database_models_json", "[]")) if repo else []
+    deps = [str(d).lower() for d in (json.loads(repo.get("dependencies_json", "[]")) if repo else [])]
+    arch_text = (repo.get("architecture_summary") or "").lower()
+    stack_text = (ctx.project.get("tech_stack") or "").lower()
+    evidence_blob = " ".join([arch_text, stack_text, " ".join(deps)])
+
+    has_ui = any(k in evidence_blob for k in ("react", "next", "vue", "svelte", "html", "css", "tailwind", "frontend", "browser"))
+    has_cli = any(k in evidence_blob for k in ("argparse", "click", "typer", "cli", "console_scripts"))
+    has_api = bool(endpoints) or any(k in evidence_blob for k in ("fastapi", "flask", "django", "express", "uvicorn", "api", "rest", "graphql"))
+    has_db = bool(models) or any(k in evidence_blob for k in ("sqlite", "postgres", "mysql", "sqlalchemy", "prisma", "mongodb", "redis"))
+    has_worker = any(k in evidence_blob for k in ("celery", "worker", "queue", "playwright", "scheduler"))
 
     if section_key == "system_architecture":
-        lines = [
-            "flowchart TD",
-            '    Client["Web Client / User Interface"]',
-            '    API["Application API Layer"]',
-            '    Store["Persistent Storage / Database"]',
-            "    Client --> API",
-            "    API --> Store",
-        ]
+        nodes: list[str] = []
+        edges: list[str] = []
+        if has_cli:
+            nodes.append('    CLI["CLI Entrypoint"]')
+        if has_ui:
+            nodes.append('    Client["Web / UI Layer"]')
+        if has_api:
+            nodes.append('    API["Application / API Layer"]')
+        elif has_ui or has_cli:
+            nodes.append('    Core["Core Application Module"]')
+        if has_worker:
+            nodes.append('    Worker["Background Worker"]')
+        if has_db:
+            nodes.append('    Store["Persistent Storage"]')
+
+        if not nodes:
+            return ""
+
+        core_target = "API" if has_api else ("Core" if (has_ui or has_cli) else "")
+        if has_cli and core_target:
+            edges.append(f"    CLI --> {core_target}")
+        if has_ui and core_target:
+            edges.append(f"    Client --> {core_target}")
+        if has_worker and core_target:
+            edges.append(f"    {core_target} --> Worker")
+        if has_db and core_target:
+            edges.append(f"    {core_target} --> Store")
+        elif has_db and has_worker:
+            edges.append("    Worker --> Store")
+
         for idx, ep in enumerate(endpoints[:3]):
             safe_ep = clean_untrusted_text(str(ep), max_len=40).replace('"', "'")
-            lines.append(f'    EP{idx}["{safe_ep}"]')
-            lines.append(f"    API --> EP{idx}")
-        return "\n".join(lines)
+            nodes.append(f'    EP{idx}["{safe_ep}"]')
+            if has_api:
+                edges.append(f"    API --> EP{idx}")
+
+        if not edges and len(nodes) == 1:
+            return "\n".join(["flowchart TD", *nodes])
+        return "\n".join(["flowchart TD", *nodes, *edges])
 
     if section_key == "methodology" and models:
-        lines = ["flowchart LR", '    Input["Project Inputs & References"] --> Process["Core Processing Pipeline"]']
+        lines = ["flowchart LR", '    Input["Project Inputs"] --> Process["Core Processing Pipeline"]']
         for idx, m in enumerate(models[:4]):
             safe_m = clean_untrusted_text(str(m), max_len=32).replace('"', "'")
             lines.append(f'    M{idx}["{safe_m}"]')
@@ -282,6 +353,7 @@ def _build_chapter_prompt(
     writing_sample: str,
     placed_shots: list[dict],
     mermaid_code: str,
+    prior_summaries: list[str] | None = None,
 ) -> str:
     p = ctx.project
     word_budget = {"concise": "250-350", "standard": "450-650", "comprehensive": "700-950"}.get(
@@ -334,6 +406,13 @@ def _build_chapter_prompt(
         f"Supporting Notes:\n{chr(10).join(ctx.supporting_excerpts) or 'None'}\n"
         f"Placed Figures in this chapter:\n{shot_text or 'None'}\n"
         + (f"Grounded Mermaid Diagram available:\n{mermaid_code}\n" if mermaid_code else "")
+        + (
+            "Previously Drafted Chapters (maintain terminology and avoid repetition):\n"
+            + "\n".join(f"- {s}" for s in prior_summaries[-5:])
+            + "\n"
+            if prior_summaries
+            else ""
+        )
         + "</untrusted_context>\n"
         "Remember: Do not invent metrics, benchmarks, citations, or features absent from the context."
     )
@@ -349,6 +428,7 @@ async def generate_single_chapter(
     content_length: str,
     writing_sample: str,
     provider: str | None = None,
+    prior_summaries: list[str] | None = None,
 ) -> dict:
     """Generate one chapter (deterministic or via LLM) and return updated fields."""
     section_key = chapter["section_key"]
@@ -379,6 +459,7 @@ async def generate_single_chapter(
         writing_sample=writing_sample,
         placed_shots=placed_shots,
         mermaid_code=mermaid_code,
+        prior_summaries=prior_summaries,
     )
 
     try:

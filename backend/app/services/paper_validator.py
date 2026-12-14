@@ -1,3 +1,5 @@
+import hashlib
+import json
 import re
 from collections import Counter
 
@@ -11,6 +13,7 @@ from app.services.llm_service import LLMError, generate_text
 from app.services.paper_generator import (
     build_shared_research_context,
     load_paper_context,
+    resolve_draft_citation_slots,
     summarize_section_deterministically,
 )
 
@@ -24,6 +27,43 @@ METADATA_OVERCLAIM_RE = re.compile(
     r"(?:as\s+shown\s+in\s+(?:Table|Figure)\s+\d+|the\s+authors\s+prove|\"[^\"]{25,}\")\s*\[(\d+)\]",
     re.IGNORECASE,
 )
+AUTHOR_YEAR_RE = re.compile(
+    r"\(([A-Z][A-Za-z'-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z'-]+|\s+et\s+al\.)?),\s*(\d{4}|n\.d\.)\)"
+)
+
+
+def compute_paper_content_digest(draft: PaperDraftResponse, approved_citations: list[dict], project: dict | None = None) -> str:
+    """Compute a deterministic digest binding validation to draft content, metadata, and approved sources (AI-01)."""
+    proj = project or {}
+    payload = {
+        "draft_status": draft.status,
+        "citation_style": draft.citation_style,
+        "research_questions": draft.research_questions,
+        "datasets": draft.datasets,
+        "experimental_methodology": draft.experimental_methodology,
+        "user_results": draft.user_results,
+        "student_name": proj.get("student_name", ""),
+        "university": proj.get("university", ""),
+        "sections": [
+            {
+                "key": s.section_key,
+                "include": bool(s.include_in_paper),
+                "status": s.status,
+                "md": s.content_markdown or "",
+            }
+            for s in draft.sections
+        ],
+        "citations": [
+            {
+                "id": c.get("id", ""),
+                "has_full_text": bool(c.get("has_full_text")),
+                "title": c.get("title", ""),
+            }
+            for c in approved_citations
+        ],
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 async def validate_paper_manuscript(
@@ -80,7 +120,31 @@ async def validate_paper_manuscript(
             )
         )
 
-    # Check unapproved citations in library
+    # Check unapproved citations in library and authorship details (AI-01)
+    if not (ctx.project.get("student_name") or "").strip() or not (ctx.project.get("university") or "").strip():
+        issues.append(
+            ValidationIssue(
+                severity="warning",
+                category="missing_authorship",
+                section_key="title_keywords",
+                section_title="Title & Keywords",
+                message="Author name or institution/university is missing.",
+                suggestion="Complete Student/Author Name and University in Project Details.",
+            )
+        )
+
+    if len(ctx.approved_citations) == 0:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                category="missing_references",
+                section_key="references",
+                section_title="References",
+                message="No approved academic references are attached to this paper.",
+                suggestion="Search, verify, and approve at least one source in Citations & Discovery.",
+            )
+        )
+
     with get_db() as conn:
         unapproved_cnt = conn.execute(
             "SELECT COUNT(*) FROM paper_citations WHERE project_id = ? AND approved = 0",
@@ -97,10 +161,24 @@ async def validate_paper_manuscript(
         )
 
     included = [s for s in draft.sections if s.include_in_paper]
+    slot_to_entry, withdrawn_slots = resolve_draft_citation_slots(draft.id, ctx.approved_citations)
+    id_to_slot = {
+        entry["id"]: slot
+        for slot, entry in slot_to_entry.items()
+        if entry.get("resolution_status") == "approved"
+    }
     max_cit = len(ctx.approved_citations)
     max_fig = len(ctx.screenshots)
     max_sec = len(included)
     used_cit_nums: set[int] = set()
+    used_cit_ids: set[str] = set()
+    approved_author_years: set[tuple[str, str]] = set()
+    for c in ctx.approved_citations:
+        authors = json.loads(c["authors_json"]) if isinstance(c.get("authors_json"), str) else c.get("authors", [])
+        yr = str(c.get("year") or "n.d.")
+        if authors:
+            last = authors[0].split()[-1].lower()
+            approved_author_years.add((last, yr))
     supplied_nums = {f"{v:g}" for v in shared.supplied_metrics.values()}
     metric_values_seen: dict[str, set[str]] = {}
     all_prose_chunks: list[str] = []
@@ -167,22 +245,96 @@ async def validate_paper_manuscript(
                 )
             )
 
-        # 4. Citation range check
-        for m in re.finditer(r"\[(\d+)\]", text):
-            num = int(m.group(1))
-            if num < 1 or num > max_cit:
+        # 4. Citation range, grouped, canonical-ID, withdrawn & author-year checks (AI-01, AI-02)
+        for m in re.finditer(r"\[(?:SRC:)?(cit_[A-Za-z0-9_]+)\]", text):
+            cid = m.group(1)
+            if cid not in id_to_slot:
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        category="withdrawn_citation",
+                        section_key=sec.section_key,
+                        section_title=sec.title,
+                        message=f"Citation [{cid}] refers to a removed or unapproved source.",
+                        suggestion="Restore/approve the original source or update the claim.",
+                    )
+                )
+            else:
+                used_cit_ids.add(cid)
+                used_cit_nums.add(id_to_slot[cid])
+
+        for gm in re.finditer(r"\[(\d+(?:\s*[-,]\s*\d+)*)\]", text):
+            raw_group = gm.group(1)
+            expanded: list[int] = []
+            bad_range = False
+            for part in raw_group.split(","):
+                part = part.strip()
+                if "-" in part:
+                    bounds = [b.strip() for b in part.split("-", 1)]
+                    a, b = int(bounds[0]), int(bounds[1])
+                    if a > b or (b - a) > 50:
+                        bad_range = True
+                    else:
+                        expanded.extend(range(a, b + 1))
+                else:
+                    expanded.append(int(part))
+            if bad_range:
                 issues.append(
                     ValidationIssue(
                         severity="error",
                         category="invalid_citation",
                         section_key=sec.section_key,
                         section_title=sec.title,
-                        message=f"Citation [{num}] does not exist in approved references (1..{max_cit}).",
-                        suggestion="Replace with a valid approved citation marker or approve the missing source.",
+                        message=f"Malformed grouped citation range [{raw_group}].",
+                        suggestion="Fix the citation range order.",
                     )
                 )
-            else:
-                used_cit_nums.add(num)
+                continue
+            for num in expanded:
+                entry = slot_to_entry.get(num)
+                if entry and entry.get("resolution_status") == "withdrawn":
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            category="withdrawn_citation",
+                            section_key=sec.section_key,
+                            section_title=sec.title,
+                            message=f"Citation [{num}] points to removed/unapproved source '{entry.get('title', 'Unknown')}'.",
+                            suggestion="Re-approve the original source or remove/replace the claim.",
+                        )
+                    )
+                elif entry and entry.get("resolution_status") == "approved":
+                    used_cit_nums.add(num)
+                    used_cit_ids.add(str(entry.get("id", "")))
+                elif num < 1 or num > max_cit:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            category="invalid_citation",
+                            section_key=sec.section_key,
+                            section_title=sec.title,
+                            message=f"Citation [{num}] does not exist in approved references (1..{max_cit}).",
+                            suggestion="Replace with a valid approved citation marker or approve the missing source.",
+                        )
+                    )
+                else:
+                    used_cit_nums.add(num)
+
+        if draft.citation_style == "apa":
+            for am in AUTHOR_YEAR_RE.finditer(text):
+                author_tok = am.group(1).split()[0].rstrip(",").lower()
+                yr_tok = am.group(2)
+                if (author_tok, yr_tok) not in approved_author_years:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            category="invalid_citation",
+                            section_key=sec.section_key,
+                            section_title=sec.title,
+                            message=f"Author-year citation '({am.group(1)}, {yr_tok})' does not match any approved reference.",
+                            suggestion="Ensure the cited author and year match an approved source.",
+                        )
+                    )
 
         # 5. Cross-section and figure reference checks
         for fm in re.finditer(r"\bFigure\s+(\d+)", text, re.IGNORECASE):
@@ -252,7 +404,13 @@ async def validate_paper_manuscript(
             metric_values_seen.setdefault(key, set()).add(val)
 
     # Unused approved citations
-    unused = [i for i in range(1, max_cit + 1) if i not in used_cit_nums]
+    unused = [
+        slot
+        for slot, entry in slot_to_entry.items()
+        if entry.get("resolution_status") == "approved"
+        and slot not in used_cit_nums
+        and entry.get("id") not in used_cit_ids
+    ]
     if unused:
         issues.append(
             ValidationIssue(
@@ -294,19 +452,26 @@ async def validate_paper_manuscript(
     err_cnt = sum(1 for i in issues if i.severity == "error")
     warn_cnt = sum(1 for i in issues if i.severity == "warning")
     heur_cnt = sum(1 for i in issues if i.severity == "heuristic")
-    human_review_ready = (draft.status == "completed") and (err_cnt == 0)
+    generation_completed = draft.status == "completed"
+    structural_validation_passed = err_cnt == 0
+    human_review_ready = generation_completed and structural_validation_passed
     blocking_submission_cats = {
         "empty_section",
         "invalid_citation",
+        "withdrawn_citation",
+        "missing_references",
+        "missing_authorship",
         "missing_objectives",
         "missing_methodology",
         "missing_evidence",
         "unresolved_review_marker",
         "unsupported_quantitative_claim",
     }
-    submission_ready = human_review_ready and (unresolved_flags == 0) and not any(
+    evidence_requires_review = (unresolved_flags > 0) or any(
         i.category in blocking_submission_cats for i in issues
     )
+    submission_ready = human_review_ready and not evidence_requires_review
+    content_digest = compute_paper_content_digest(draft, ctx.approved_citations, ctx.project)
 
     llm_notes = ""
     if llm_review:
@@ -330,12 +495,18 @@ async def validate_paper_manuscript(
             except LLMError as exc:
                 llm_notes = f"Optional LLM review unavailable: {exc}"
 
-    return PaperValidationResponse(
+    resp = PaperValidationResponse(
         draft_id=draft.id,
         generation_status=draft.status,
         review_ready=human_review_ready,
         human_review_ready=human_review_ready,
         submission_ready=submission_ready,
+        generation_completed=generation_completed,
+        structural_validation_passed=structural_validation_passed,
+        evidence_requires_review=evidence_requires_review,
+        author_review_required=True,
+        content_digest=content_digest,
+        is_stale=False,
         unresolved_review_flags=unresolved_flags,
         error_count=err_cnt,
         warning_count=warn_cnt,
@@ -343,3 +514,9 @@ async def validate_paper_manuscript(
         issues=issues,
         llm_consistency_notes=llm_notes,
     )
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE paper_drafts SET last_validated_digest = ?, last_validated_json = ? WHERE id = ?",
+            (content_digest, resp.model_dump_json(), draft.id),
+        )
+    return resp

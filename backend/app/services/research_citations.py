@@ -1,7 +1,8 @@
+import asyncio
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 import httpx
@@ -11,7 +12,34 @@ from app.schemas.models import DiscoveredPaper
 from app.services.security import clean_untrusted_text
 
 API_TIMEOUT_SECONDS = 12.0
+SEARCH_CACHE_TTL_SECONDS = 900
+MAX_SEARCH_CACHE_ENTRIES = 100
 USER_AGENT = "ScholarForge-AI/0.3 (academic-research-tool)"
+
+
+async def _get_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: dict | None = None,
+    headers: dict | None = None,
+) -> httpx.Response:
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            resp = await client.get(url, params=params, headers=headers)
+            if resp.status_code in {429, 502, 503, 504} and attempt == 0:
+                await asyncio.sleep(0.2)
+                continue
+            return resp
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_exc = exc
+            if attempt == 0:
+                await asyncio.sleep(0.2)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 def _reconstruct_openalex_abstract(inverted_index: dict | None) -> str:
@@ -56,7 +84,8 @@ async def _search_openalex(
     if filters:
         params["filter"] = ",".join(filters)
 
-    resp = await client.get(
+    resp = await _get_with_retry(
+        client,
         "https://api.openalex.org/works",
         params=params,
         headers={"User-Agent": USER_AGENT},
@@ -114,7 +143,8 @@ async def _search_crossref(
     if filters:
         params["filter"] = ",".join(filters)
 
-    resp = await client.get(
+    resp = await _get_with_retry(
+        client,
         "https://api.crossref.org/works",
         params=params,
         headers={"User-Agent": USER_AGENT},
@@ -160,14 +190,15 @@ async def _search_crossref(
     return results
 
 
-async def search_academic_papers(
+async def search_academic_papers_detailed(
     query: str,
     year_from: int | None = None,
     year_to: int | None = None,
     source: str = "all",
     limit: int = 8,
-) -> list[DiscoveredPaper]:
-    """Search Crossref and/or OpenAlex with SQLite caching."""
+    refresh: bool = False,
+) -> tuple[list[DiscoveredPaper], list[str]]:
+    """Search Crossref and/or OpenAlex with TTL-bounded SQLite cache and partial-outage awareness (AI-09)."""
     clean_q = clean_untrusted_text(query, max_len=200)
     if not clean_q:
         raise ValueError("Search query cannot be empty.")
@@ -175,17 +206,26 @@ async def search_academic_papers(
     bounded_limit = max(1, min(limit, 15))
     cache_raw = f"{clean_q.lower()}|{year_from}|{year_to}|{source}|{bounded_limit}"
     cache_key = hashlib.sha256(cache_raw.encode("utf-8")).hexdigest()
+    now_dt = datetime.now(timezone.utc)
 
-    with get_db() as conn:
-        cached = conn.execute(
-            "SELECT results_json FROM research_search_cache WHERE cache_key = ?",
-            (cache_key,),
-        ).fetchone()
-        if cached:
-            return [
-                DiscoveredPaper.model_validate(item)
-                for item in json.loads(cached["results_json"])
-            ]
+    if not refresh:
+        with get_db() as conn:
+            cached = conn.execute(
+                "SELECT results_json, created_at FROM research_search_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if cached:
+                try:
+                    created_dt = datetime.fromisoformat(cached["created_at"])
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=timezone.utc)
+                    if (now_dt - created_dt) <= timedelta(seconds=SEARCH_CACHE_TTL_SECONDS):
+                        return [
+                            DiscoveredPaper.model_validate(item)
+                            for item in json.loads(cached["results_json"])
+                        ], []
+                except Exception:
+                    pass
 
     collected: list[DiscoveredPaper] = []
     errors: list[str] = []
@@ -217,31 +257,86 @@ async def search_academic_papers(
             seen_keys.add(key)
             deduped.append(p)
 
-    with get_db() as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO research_search_cache (cache_key, results_json, created_at) VALUES (?, ?, ?)",
-            (
-                cache_key,
-                json.dumps([d.model_dump() for d in deduped]),
-                datetime.now(timezone.utc).isoformat(),
-            ),
-        )
+    # Do NOT cache partial-outage results so future searches recover full provider coverage (AI-09)
+    if not errors:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO research_search_cache (cache_key, results_json, created_at) VALUES (?, ?, ?)",
+                (
+                    cache_key,
+                    json.dumps([d.model_dump() for d in deduped]),
+                    now_dt.isoformat(),
+                ),
+            )
+            conn.execute(
+                """
+                DELETE FROM research_search_cache
+                WHERE cache_key NOT IN (
+                    SELECT cache_key FROM research_search_cache
+                    ORDER BY created_at DESC LIMIT ?
+                )
+                """,
+                (MAX_SEARCH_CACHE_ENTRIES,),
+            )
 
-    return deduped
+    return deduped, errors
+
+
+async def search_academic_papers(
+    query: str,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    source: str = "all",
+    limit: int = 8,
+    refresh: bool = False,
+) -> list[DiscoveredPaper]:
+    results, _ = await search_academic_papers_detailed(
+        query=query,
+        year_from=year_from,
+        year_to=year_to,
+        source=source,
+        limit=limit,
+        refresh=refresh,
+    )
+    return results
+
+
+def normalize_doi(doi: str) -> str:
+    clean_doi = (doi or "").strip()
+    for prefix in (
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+        "DOI:",
+    ):
+        if clean_doi.startswith(prefix):
+            clean_doi = clean_doi[len(prefix) :].strip()
+    return clean_doi
 
 
 async def verify_doi_crossref(doi: str) -> DiscoveredPaper:
-    clean_doi = doi.strip().removeprefix("https://doi.org/").removeprefix("http://doi.org/")
+    clean_doi = normalize_doi(doi)
     if not re.match(r"^10\.\d{4,9}/\S+$", clean_doi):
         raise ValueError("Invalid DOI format. Expected e.g. 10.1109/ACCESS.2023.123456.")
 
-    async with httpx.AsyncClient(timeout=API_TIMEOUT_SECONDS) as client:
-        resp = await client.get(
-            f"https://api.crossref.org/works/{quote(clean_doi, safe='')}",
-            headers={"User-Agent": USER_AGENT},
-        )
+    try:
+        async with httpx.AsyncClient(timeout=API_TIMEOUT_SECONDS) as client:
+            resp = await _get_with_retry(
+                client,
+                f"https://api.crossref.org/works/{quote(clean_doi, safe='')}",
+                headers={"User-Agent": USER_AGENT},
+            )
+    except httpx.TimeoutException as exc:
+        raise ValueError("Crossref DOI lookup timed out.") from exc
+    except httpx.TransportError as exc:
+        raise ValueError(f"Crossref DOI network error: {exc}") from exc
+
     if resp.status_code == 404:
         raise ValueError(f"DOI '{clean_doi}' was not found in Crossref.")
+    if resp.status_code >= 500:
+        raise ValueError(f"Crossref service unavailable (HTTP {resp.status_code}).")
     if resp.status_code >= 400:
         raise ValueError(f"Crossref DOI lookup failed (HTTP {resp.status_code}).")
 

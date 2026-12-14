@@ -51,15 +51,69 @@ async def refine_selected_text(
         temperature=0.25,
         max_tokens=1200,
     )
+    revised = res.text.strip()
+    ok, invariant_warnings = verify_factual_invariants(selected_text, revised)
     return RefineTextResponse(
         original_text=selected_text,
-        revised_text=res.text.strip(),
+        revised_text=revised,
         action=action,
         provider=res.provider,
         model=res.model,
         prompt_tokens=res.prompt_tokens,
         completion_tokens=res.completion_tokens,
+        safe_to_apply=ok,
+        invariant_warnings=invariant_warnings,
     )
+
+
+_NUMERIC_UNIT_RE = re.compile(
+    r"(?<!\w)\d+(?:\.\d+)?%?(?:\s*(?:ms|s|sec|min|hr|kb|mb|gb|tb|hz|khz|mhz|ghz|fps|px|em|rem|pt|mm|cm|kg|g|mg|samples?|epochs?|layers?|params?|users?|rows?))?(?!\w)",
+    re.IGNORECASE,
+)
+_EQUATION_RE = re.compile(r"\$\$.*?\$\$|\$[^$\n]+?\$", re.DOTALL)
+_CIT_TOKEN_RE = re.compile(
+    r"\[(?:SRC:)?cit_[A-Za-z0-9_]+\]|\[\d+(?:\s*[-,]\s*\d+)*\]|\([A-Z][A-Za-z'-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z'-]+|\s+et\s+al\.)?,\s*(?:\d{4}|n\.d\.)\)"
+)
+_FIG_TABLE_RE = re.compile(r"\b(?:Figure|Fig\.|Table)\s+\d+(?:\.\d+)?", re.IGNORECASE)
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|neither|nor|without|cannot|can't|won't|didn't|doesn't|isn't|aren't|wasn't|weren't|unable|fails|failed)\b",
+    re.IGNORECASE,
+)
+
+
+def verify_factual_invariants(original: str, revised: str) -> tuple[bool, list[str]]:
+    """Deterministically verify protected facts, numbers, equations, citations, refs, markers, and negation (AI-04)."""
+    warnings: list[str] = []
+
+    if revised.count("[REVIEW REQUIRED") != original.count("[REVIEW REQUIRED"):
+        warnings.append("Review-required marker count changed during refinement.")
+
+    orig_nums = sorted(re.sub(r"\s+", "", m.lower()) for m in _NUMERIC_UNIT_RE.findall(original))
+    rev_nums = sorted(re.sub(r"\s+", "", m.lower()) for m in _NUMERIC_UNIT_RE.findall(revised))
+    if orig_nums != rev_nums:
+        warnings.append("Numeric values, percentages, or units changed during refinement.")
+
+    orig_eq = [re.sub(r"\s+", " ", m.strip()) for m in _EQUATION_RE.findall(original)]
+    rev_eq = [re.sub(r"\s+", " ", m.strip()) for m in _EQUATION_RE.findall(revised)]
+    if orig_eq != rev_eq:
+        warnings.append("Mathematical equations changed during refinement.")
+
+    orig_cit = sorted(re.sub(r"\s+", "", m) for m in _CIT_TOKEN_RE.findall(original))
+    rev_cit = sorted(re.sub(r"\s+", "", m) for m in _CIT_TOKEN_RE.findall(revised))
+    if orig_cit != rev_cit:
+        warnings.append("Citation markers changed during refinement.")
+
+    orig_fig = sorted(re.sub(r"\s+", " ", m.lower()) for m in _FIG_TABLE_RE.findall(original))
+    rev_fig = sorted(re.sub(r"\s+", " ", m.lower()) for m in _FIG_TABLE_RE.findall(revised))
+    if orig_fig != rev_fig:
+        warnings.append("Figure or table references changed during refinement.")
+
+    orig_neg = len(_NEGATION_RE.findall(original))
+    rev_neg = len(_NEGATION_RE.findall(revised))
+    if orig_neg != rev_neg:
+        warnings.append("Consequential negation count changed during refinement.")
+
+    return (len(warnings) == 0), warnings
 
 
 def analyze_text_quality(text: str) -> QualityCheckResponse:
@@ -174,9 +228,11 @@ async def auto_refine_section_text(
     if not revised:
         return content_markdown, res.prompt_tokens, res.completion_tokens
 
-    # Guard against accidental removal of [REVIEW REQUIRED] markers or severe truncation
-    orig_markers = content_markdown.count("[REVIEW REQUIRED")
-    if revised.count("[REVIEW REQUIRED") < orig_markers or len(revised) < len(content_markdown) * 0.6:
+    # Guard against accidental removal of [REVIEW REQUIRED] markers, truncation, or protected fact changes (AI-04)
+    if len(revised) < len(content_markdown) * 0.6:
+        return content_markdown, res.prompt_tokens, res.completion_tokens
+    ok, _ = verify_factual_invariants(content_markdown, revised)
+    if not ok:
         return content_markdown, res.prompt_tokens, res.completion_tokens
 
     return revised, res.prompt_tokens, res.completion_tokens

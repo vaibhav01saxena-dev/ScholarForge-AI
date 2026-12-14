@@ -1,5 +1,9 @@
 # ScholarForge reliability repair tracker
 
+**R6 · 14 December 2026 · 8 open · 41 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
+
+Open by severity — 4 High, 4 Medium and 0 Low (plus `SEC-05` High mitigated). The [R6 verification report](../SCHOLARFORGE_R6_REPORT.md) records root causes, changed files, tests and limits for each G10 and G11 finding (`109` backend cases and `26` Chromium cases passing on Windows; no deployment, push, or live AI calls).
+
 **R5 · 14 December 2026 · 16 open · 33 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
 
 Open by severity — 8 High, 8 Medium and 0 Low (plus `SEC-05` High mitigated). The [R5 verification report](../SCHOLARFORGE_R5_REPORT.md) records root causes, changed files, tests and limits for each G08 and G09 finding (`101` backend cases and `26` Chromium cases passing on Windows; no deployment or push). Note on `UI-05`: in-memory `UNSAVED_BRIEF_CACHE` preserves unsaved brief edits across step switches, but full browser refresh recovery remains an unimplemented residual gap tracked for future frontend persistence.
@@ -145,10 +149,10 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| AI-01 | High | Submission readiness misses unresolved sections and citations | 524 | reproduced | Test missing sources, missing authors, grouped and author-year references, exclusions, edits after validation and switching papers. | Open | — |
-| AI-02 | High | Removing a source silently changes what a claim cites | 538 | reproduced | Change approval, metadata and order after generation, duplicate a draft, export every format and compare each claim's resolved source. | Open | — |
-| AI-03 | High | Full text and verified status overstate evidence | 552 | reproduced | Test empty, scanned, irrelevant, late-page and valid PDFs, manual metadata, more than 15 sources and disclosure without sign-off. | Open | — |
-| AI-09 | Medium | Partial research search results can become permanent | 636 | code inspection | Test partial outage then recovery, empty responses, DOI normalization, timeout and cache expiry. Live provider coverage remains unverified. | Open | — |
+| AI-01 | High | Submission readiness misses unresolved sections and citations | 524 | reproduced | Test missing sources, missing authors, grouped and author-year references, exclusions, edits after validation and switching papers. | Verified | [Revision-digest validation, missing refs/authorship, grouped & APA citation checks](../SCHOLARFORGE_R6_REPORT.md#ai-01) · R6 |
+| AI-02 | High | Removing a source silently changes what a claim cites | 538 | reproduced | Change approval, metadata and order after generation, duplicate a draft, export every format and compare each claim's resolved source. | Verified | [Draft citation snapshot, withdrawn-citation detection, duplicate & export preservation](../SCHOLARFORGE_R6_REPORT.md#ai-02) · R6 |
+| AI-03 | High | Full text and verified status overstate evidence | 552 | reproduced | Test empty, scanned, irrelevant, late-page and valid PDFs, manual metadata, more than 15 sources and disclosure without sign-off. | Verified | [Scanned/empty PDF guard, provenance labels, >15 limit note, neutral AI disclosure](../SCHOLARFORGE_R6_REPORT.md#ai-03) · R6 |
+| AI-09 | Medium | Partial research search results can become permanent | 636 | code inspection | Test partial outage then recovery, empty responses, DOI normalization, timeout and cache expiry. Live provider coverage remains unverified. | Verified | [TTL-bounded cache, no partial-outage caching, warning headers, DOI/retry classification](../SCHOLARFORGE_R6_REPORT.md#ai-09) · R6 |
 
 ## G11 · Generation context and protected facts
 
@@ -156,10 +160,10 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| AI-04 | High | Refinement accepts changed measurements and citations | 566 | reproduced | Use adversarial offline edits with changed units, dropped negation, swapped sources, marker substitutions and legitimate paraphrases. | Open | — |
-| AI-05 | Medium | A generated architecture diagram invents components | 580 | reproduced | Compare CLI, static site, monolith and multi-service fixtures. Assert no unsupported entities or edges and flag unknown diagram syntax. | Open | — |
-| AI-06 | Medium | Uploaded supporting evidence may never reach the model | 594 | code inspection | Use unique sentinels per format, verify both pipelines, unsupported format messaging, privacy isolation and deterministic truncation. | Open | — |
-| AI-07 | Medium | Context coverage changes between generation paths | 608 | code inspection | Snapshot prompts for full, retry and regeneration paths. Evaluate contradictions, hostile instruction-like evidence and unsupported claims with human scoring on authorized outputs. | Open | — |
+| AI-04 | High | Refinement accepts changed measurements and citations | 566 | reproduced | Use adversarial offline edits with changed units, dropped negation, swapped sources, marker substitutions and legitimate paraphrases. | Verified | [Deterministic `verify_factual_invariants` guard across numbers, equations, citations, markers & negation](../SCHOLARFORGE_R6_REPORT.md#ai-04) · R6 |
+| AI-05 | Medium | A generated architecture diagram invents components | 580 | reproduced | Compare CLI, static site, monolith and multi-service fixtures. Assert no unsupported entities or edges and flag unknown diagram syntax. | Verified | [Evidence-gated `build_grounded_mermaid` for CLI, static, API, worker & storage layers](../SCHOLARFORGE_R6_REPORT.md#ai-05) · R6 |
+| AI-06 | Medium | Uploaded supporting evidence may never reach the model | 594 | code inspection | Use unique sentinels per format, verify both pipelines, unsupported format messaging, privacy isolation and deterministic truncation. | Verified | [Bounded TXT/MD/PDF/DOCX extraction & image/unsupported notices in both pipelines](../SCHOLARFORGE_R6_REPORT.md#ai-06) · R6 |
+| AI-07 | Medium | Context coverage changes between generation paths | 608 | code inspection | Snapshot prompts for full, retry and regeneration paths. Evaluate contradictions, hostile instruction-like evidence and unsupported claims with human scoring on authorized outputs. | Verified | [Shared context, supporting excerpts & prior summaries across full, retry & single-section regen](../SCHOLARFORGE_R6_REPORT.md#ai-07) · R6 |
 
 ## G12 · Document representation and format fidelity
 

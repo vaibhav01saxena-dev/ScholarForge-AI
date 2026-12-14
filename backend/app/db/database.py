@@ -330,6 +330,10 @@ def init_db(db_path: Path | None = None) -> None:
             conn.execute(
                 "ALTER TABLE paper_citations ADD COLUMN pdf_path TEXT NOT NULL DEFAULT ''"
             )
+        if "extraction_status" not in cit_cols:
+            conn.execute(
+                "ALTER TABLE paper_citations ADD COLUMN extraction_status TEXT NOT NULL DEFAULT 'metadata_only'"
+            )
 
         for tbl in ("report_drafts", "paper_drafts"):
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
@@ -337,6 +341,20 @@ def init_db(db_path: Path | None = None) -> None:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN title TEXT NOT NULL DEFAULT ''")
             if "revision" not in cols:
                 conn.execute(f"ALTER TABLE {tbl} ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+
+        paper_cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_drafts)").fetchall()}
+        if "citation_snapshot_json" not in paper_cols:
+            conn.execute(
+                "ALTER TABLE paper_drafts ADD COLUMN citation_snapshot_json TEXT NOT NULL DEFAULT '{}'"
+            )
+        if "last_validated_digest" not in paper_cols:
+            conn.execute(
+                "ALTER TABLE paper_drafts ADD COLUMN last_validated_digest TEXT NOT NULL DEFAULT ''"
+            )
+        if "last_validated_json" not in paper_cols:
+            conn.execute(
+                "ALTER TABLE paper_drafts ADD COLUMN last_validated_json TEXT NOT NULL DEFAULT '{}'"
+            )
 
         for tbl in ("report_chapters", "paper_sections"):
             cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 
 from app.db.database import get_db
 from app.services.llm_service import LLMError, generate_text
-from app.services.report_generator import ProjectContext
+from app.services.report_generator import ProjectContext, load_supporting_doc_excerpts
 from app.services.research_citations import (
     format_bibliography_entry,
     format_in_text_citation,
@@ -93,6 +93,131 @@ class SharedResearchContext:
     citation_briefs: list[dict]
     figure_anchors: list[str]
     reference_guidance: list[str]
+    supporting_excerpts: list[str] = field(default_factory=list)
+
+
+def _provenance_label(cit: dict) -> str:
+    ext_status = cit.get("extraction_status") or ""
+    if bool(cit.get("has_full_text")) and (cit.get("full_text_excerpt") or "").strip():
+        if ext_status == "partial_text_extracted":
+            return "PARTIAL PDF EXTRACTED"
+        return "FULL-TEXT EXTRACTED"
+    if ext_status == "scanned_or_empty":
+        return "SCANNED/EMPTY PDF — ABSTRACT ONLY" if (cit.get("abstract") or "").strip() else "SCANNED/EMPTY PDF — METADATA ONLY"
+    if (cit.get("abstract") or "").strip():
+        if (cit.get("doi") or "").strip() and cit.get("source") in {"crossref", "openalex"}:
+            return "DOI-VERIFIED ABSTRACT"
+        return "ABSTRACT ONLY"
+    return "MANUAL METADATA"
+
+
+def snapshot_draft_citations(draft_id: str, approved_citations: list[dict]) -> dict:
+    """Persist stable slot->citation_id mapping and metadata snapshot on paper_drafts (AI-02)."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT citation_snapshot_json FROM paper_drafts WHERE id = ?",
+            (draft_id,),
+        ).fetchone()
+        existing = {}
+        if row and row["citation_snapshot_json"]:
+            try:
+                existing = json.loads(row["citation_snapshot_json"]) or {}
+            except Exception:
+                existing = {}
+        slots: dict[str, str] = dict(existing.get("slots") or {})
+        items: dict[str, dict] = dict(existing.get("items") or {})
+
+        assigned_ids = set(slots.values())
+        next_slot = max([int(k) for k in slots.keys() if str(k).isdigit()], default=0) + 1
+
+        for cit in approved_citations:
+            cid = cit["id"]
+            authors = (
+                json.loads(cit["authors_json"])
+                if isinstance(cit.get("authors_json"), str)
+                else cit.get("authors", [])
+            )
+            items[cid] = {
+                "id": cid,
+                "citation_key": cit.get("citation_key", ""),
+                "title": cit.get("title", ""),
+                "authors": authors,
+                "authors_json": json.dumps(authors),
+                "year": cit.get("year"),
+                "doi": cit.get("doi", ""),
+                "venue": cit.get("venue", ""),
+                "abstract": cit.get("abstract", ""),
+                "has_full_text": bool(cit.get("has_full_text")),
+                "extraction_status": cit.get("extraction_status", "metadata_only"),
+                "source": cit.get("source", "manual"),
+            }
+            if cid not in assigned_ids:
+                slots[str(next_slot)] = cid
+                assigned_ids.add(cid)
+                next_slot += 1
+
+        snapshot = {"slots": slots, "items": items}
+        conn.execute(
+            "UPDATE paper_drafts SET citation_snapshot_json = ? WHERE id = ?",
+            (json.dumps(snapshot), draft_id),
+        )
+    return snapshot
+
+
+def resolve_draft_citation_slots(
+    draft_id: str, current_approved_citations: list[dict]
+) -> tuple[dict[int, dict], list[dict]]:
+    """Resolve [N] slot numbers deterministically against snapshot + live approved citations (AI-02)."""
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT citation_snapshot_json FROM paper_drafts WHERE id = ?",
+            (draft_id,),
+        ).fetchone()
+    snapshot = {}
+    if row and row["citation_snapshot_json"]:
+        try:
+            snapshot = json.loads(row["citation_snapshot_json"]) or {}
+        except Exception:
+            snapshot = {}
+
+    current_by_id = {c["id"]: c for c in current_approved_citations}
+    slots_raw: dict[str, str] = snapshot.get("slots") or {}
+    items_raw: dict[str, dict] = snapshot.get("items") or {}
+
+    slot_to_entry: dict[int, dict] = {}
+    withdrawn: list[dict] = []
+    seen_ids: set[str] = set()
+
+    if slots_raw:
+        for k_str, cid in sorted(
+            slots_raw.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 9999
+        ):
+            if not str(k_str).isdigit():
+                continue
+            slot_num = int(k_str)
+            seen_ids.add(cid)
+            if cid in current_by_id:
+                entry = dict(current_by_id[cid])
+                entry["resolution_status"] = "approved"
+                entry["slot"] = slot_num
+                slot_to_entry[slot_num] = entry
+            else:
+                snap_item = dict(items_raw.get(cid) or {"id": cid, "title": "Removed source"})
+                snap_item["resolution_status"] = "withdrawn"
+                snap_item["slot"] = slot_num
+                slot_to_entry[slot_num] = snap_item
+                withdrawn.append(snap_item)
+
+    next_slot = max(slot_to_entry.keys(), default=0) + 1
+    for cit in current_approved_citations:
+        if cit["id"] not in seen_ids:
+            entry = dict(cit)
+            entry["resolution_status"] = "approved"
+            entry["slot"] = next_slot
+            slot_to_entry[next_slot] = entry
+            next_slot += 1
+
+    return slot_to_entry, withdrawn
 
 
 def _humanize_models(raw_models: list[str]) -> tuple[list[str], list[str]]:
@@ -163,6 +288,7 @@ def load_paper_context(project_id: str, user_id: str) -> PaperContext:
         references=[dict(r) for r in ref_rows],
         repo_analyses=[dict(r) for r in repo_rows],
         screenshots=[dict(s) for s in shot_rows],
+        supporting_excerpts=load_supporting_doc_excerpts(project_id),
         approved_citations=[dict(c) for c in cit_rows],
     )
 
@@ -215,28 +341,34 @@ def build_shared_research_context(
     meta_only_count = 0
     for idx, cit in enumerate(ctx.approved_citations[:15], start=1):
         marker = format_in_text_citation(idx, cit, citation_style)
-        has_full = bool(cit.get("has_full_text"))
+        has_full = bool(cit.get("has_full_text")) and bool((cit.get("full_text_excerpt") or "").strip())
         if not has_full:
             meta_only_count += 1
         excerpt_src = (
             cit.get("full_text_excerpt")
-            if has_full and cit.get("full_text_excerpt")
+            if has_full
             else cit.get("abstract", "")
         )
         citation_briefs.append(
             {
+                "id": cit["id"],
                 "index": idx,
                 "marker": marker,
                 "title": cit["title"],
                 "year": cit.get("year") or "n.d.",
                 "doi": cit.get("doi") or "none",
-                "access": "FULL-TEXT EXCERPTS" if has_full else "METADATA/ABSTRACT ONLY",
+                "access": _provenance_label(cit),
+                "has_full_text": has_full,
                 "excerpt": clean_untrusted_text(excerpt_src, 420) or "N/A",
             }
         )
+    if len(ctx.approved_citations) > 15:
+        limitations.append(
+            f"Only the first 15 of {len(ctx.approved_citations)} approved citations are included in section prompt context."
+        )
     if meta_only_count > 0:
         limitations.append(
-            f"{meta_only_count} approved citation(s) have metadata/abstract only (no full-text PDF attached)."
+            f"{meta_only_count} approved citation(s) have metadata/abstract only (no extracted full-text PDF)."
         )
 
     figure_anchors = [
@@ -267,6 +399,7 @@ def build_shared_research_context(
         citation_briefs=citation_briefs,
         figure_anchors=figure_anchors,
         reference_guidance=ref_guidance,
+        supporting_excerpts=list(ctx.supporting_excerpts),
     )
 
 
@@ -386,8 +519,8 @@ def render_deterministic_paper_section(
         return (
             "Portions of this manuscript's drafting and structural organization were "
             "assisted by ScholarForge AI using server-configured language models. "
-            "All bibliographic references, experimental data, and technical claims "
-            "were verified and approved by the human author(s)."
+            "[AUTHOR VERIFICATION REQUIRED: Confirm that all bibliographic references, "
+            "experimental data, and technical claims have been independently verified by the human author(s).]"
         )
 
     return ""
@@ -436,6 +569,7 @@ def _build_paper_prompt(
         f"Keywords: {shared.keywords}\n"
         f"Verified Technical Facts:\n{chr(10).join(shared.verified_tech_facts) or 'None'}\n"
         f"Evidence Limitations:\n{chr(10).join(shared.evidence_limitations) or 'None'}\n"
+        f"Supporting Documents:\n{chr(10).join(shared.supporting_excerpts) or 'None'}\n"
         f"Reference Formatting Guidance:\n{chr(10).join(shared.reference_guidance) or 'None'}\n"
         f"Available Figures:\n{chr(10).join(shared.figure_anchors) or 'None'}\n"
         f"Approved Citations:\n{chr(10).join(cit_lines) or 'None'}\n"
