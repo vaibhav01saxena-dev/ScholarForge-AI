@@ -4,7 +4,7 @@ const isStaticExport = process.env.SF_STATIC_EXPORT === "1";
 
 const nextConfig: NextConfig = {
   output: isStaticExport ? "export" : "standalone",
-  distDir: process.env.SF_DIST_DIR || (isStaticExport ? ".next-static" : ".next"),
+  distDir: process.env.SF_DIST_DIR || (isStaticExport ? "out" : ".next"),
   ...(isStaticExport
     ? { trailingSlash: true, images: { unoptimized: true } }
     : { cacheComponents: true, partialPrefetching: true }),
