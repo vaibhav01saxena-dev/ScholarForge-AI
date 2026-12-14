@@ -1,3 +1,4 @@
+import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -8,6 +9,7 @@ from fastapi.responses import FileResponse
 
 from app.core.auth import AuthUser, get_current_user
 from app.core.config import settings
+from app.core.resources import acquire_heavy_slot, read_upload_bounded
 from app.db.database import ensure_storage_dirs, get_db
 from app.services.usage_limits import check_and_consume_upload_quota, check_storage_quota
 from app.schemas.models import (
@@ -17,7 +19,10 @@ from app.schemas.models import (
     WorkspaceScope,
 )
 from app.services.pdf_analyzer import sanitize_filename
-from app.services.screenshot_agent import capture_website_pages, validate_image_upload
+from app.services.screenshot_agent import (
+    capture_website_pages,
+    validate_and_normalize_image_upload,
+)
 
 router = APIRouter(prefix="/screenshots", tags=["screenshots"])
 
@@ -103,7 +108,16 @@ async def capture_screenshots(
     payload: ScreenshotCaptureRequest,
     user: AuthUser = Depends(get_current_user),
 ) -> list[ScreenshotResponse]:
-    check_and_consume_upload_quota(user.id)
+    if not settings.allow_website_capture:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Automated website capture is disabled in this profile. Please upload screenshots manually.",
+        )
+    if len(payload.paths) > settings.max_capture_pages:
+        raise HTTPException(
+            status_code=400,
+            detail=f"At most {settings.max_capture_pages} explicit paths are allowed per capture.",
+        )
     ensure_storage_dirs()
     _validate_project_if_present(payload.project_id, payload.workspace_type, user.id)
 
@@ -116,17 +130,36 @@ async def capture_screenshots(
     )
 
     try:
-        captured = await capture_website_pages(
-            base_url=payload.url,
-            dest_dir=dest_dir,
-            paths=payload.paths,
-            max_pages=payload.max_pages,
-            authorized=payload.authorized,
-        )
+        async with acquire_heavy_slot(user.id, "website capture"):
+            captured = await asyncio.wait_for(
+                capture_website_pages(
+                    base_url=payload.url,
+                    dest_dir=dest_dir,
+                    paths=payload.paths,
+                    max_pages=payload.max_pages,
+                    authorized=payload.authorized,
+                ),
+                timeout=settings.heavy_operation_timeout_seconds,
+            )
+    except HTTPException:
+        raise
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=504, detail="Website capture timed out before completing."
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Capture failed: {exc}") from exc
+
+    total_bytes = sum(item.file_size for item in captured)
+    try:
+        check_storage_quota(user.id, total_bytes)
+        check_and_consume_upload_quota(user.id)
+    except Exception:
+        for item in captured:
+            item.file_path.unlink(missing_ok=True)
+        raise
 
     now = _now_iso()
     created: list[ScreenshotResponse] = []
@@ -185,24 +218,30 @@ async def upload_manual_screenshot(
     project_id: str | None = Form(default=None),
     user: AuthUser = Depends(get_current_user),
 ) -> ScreenshotResponse:
-    check_and_consume_upload_quota(user.id)
     ensure_storage_dirs()
     clean_pid = project_id.strip() if project_id and project_id.strip() else None
     _validate_project_if_present(clean_pid, workspace_type, user.id)
 
     original_name = sanitize_filename(file.filename or "screenshot.png", "screenshot.png")
-    raw_bytes = await file.read()
-    check_storage_quota(user.id, len(raw_bytes))
+    raw_bytes = await read_upload_bounded(
+        file, settings.max_screenshot_size_bytes, "screenshot image"
+    )
 
     try:
-        mime_type = validate_image_upload(
+        mime_type, normalized_bytes = validate_and_normalize_image_upload(
             raw_bytes, original_name, settings.max_screenshot_size_bytes
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    check_storage_quota(user.id, len(normalized_bytes))
+    check_and_consume_upload_quota(user.id)
+
     shot_id = f"shot_{uuid4().hex[:12]}"
-    stored_name = f"{shot_id}_{original_name}"
+    canonical_name = (
+        f"{Path(original_name).stem}.png" if mime_type == "image/png" else original_name
+    )
+    stored_name = f"{shot_id}_{canonical_name}"
     dest_dir = (
         settings.uploads_dir
         / "screenshots"
@@ -212,7 +251,7 @@ async def upload_manual_screenshot(
     )
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = dest_dir / stored_name
-    dest_path.write_bytes(raw_bytes)
+    dest_path.write_bytes(normalized_bytes)
 
     now = _now_iso()
     final_title = title.strip() or Path(original_name).stem

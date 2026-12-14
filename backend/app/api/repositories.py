@@ -1,3 +1,4 @@
+import asyncio
 import json
 import shutil
 import tempfile
@@ -5,10 +6,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+import anyio
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 
 from app.core.auth import AuthUser, get_current_user
 from app.core.config import settings
+from app.core.resources import acquire_heavy_slot, read_upload_bounded
 from app.db.database import ensure_storage_dirs, get_db
 from app.services.usage_limits import check_and_consume_upload_quota, check_storage_quota
 from app.schemas.models import (
@@ -183,7 +186,6 @@ async def analyze_uploaded_zip(
     authorized: bool = Form(default=False),
     user: AuthUser = Depends(get_current_user),
 ) -> RepoAnalysisResponse:
-    check_and_consume_upload_quota(user.id)
     ensure_storage_dirs()
     _verify_project(project_id, workspace_type, user.id)
 
@@ -196,12 +198,21 @@ async def analyze_uploaded_zip(
     if not original_name.lower().endswith(".zip"):
         raise HTTPException(status_code=400, detail="Only .zip archives are accepted.")
 
-    raw_bytes = await file.read()
-    check_storage_quota(user.id, len(raw_bytes))
+    raw_bytes = await read_upload_bounded(file, settings.max_repo_zip_bytes, "ZIP archive")
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded ZIP archive is empty.")
-    if len(raw_bytes) > settings.max_repo_zip_bytes:
-        raise HTTPException(status_code=400, detail="ZIP archive exceeds 30 MB limit.")
+    check_storage_quota(user.id, len(raw_bytes))
+    check_and_consume_upload_quota(user.id)
+
+    def _run_zip_analysis(zip_file: Path, out_dir: Path) -> dict:
+        scanned, skipped = safe_extract_zip(zip_file, out_dir)
+        return analyze_extracted_repo(
+            extract_dir=out_dir,
+            source_type="zip_upload",
+            source_label=original_name,
+            files_scanned=scanned,
+            files_skipped=skipped,
+        )
 
     with tempfile.TemporaryDirectory(dir=settings.uploads_dir / "repositories") as tmp_dir:
         tmp_path = Path(tmp_dir)
@@ -210,14 +221,15 @@ async def analyze_uploaded_zip(
         extract_dir = tmp_path / "extracted"
 
         try:
-            scanned, skipped = safe_extract_zip(zip_path, extract_dir)
-            result = analyze_extracted_repo(
-                extract_dir=extract_dir,
-                source_type="zip_upload",
-                source_label=original_name,
-                files_scanned=scanned,
-                files_skipped=skipped,
-            )
+            async with acquire_heavy_slot(user.id, "repository analysis"):
+                result = await asyncio.wait_for(
+                    anyio.to_thread.run_sync(_run_zip_analysis, zip_path, extract_dir),
+                    timeout=settings.heavy_operation_timeout_seconds,
+                )
+        except HTTPException:
+            raise
+        except TimeoutError as exc:
+            raise HTTPException(status_code=504, detail="Repository analysis timed out.") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:

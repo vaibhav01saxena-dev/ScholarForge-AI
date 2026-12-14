@@ -1,5 +1,9 @@
 # ScholarForge reliability repair tracker
 
+**R3 · 14 December 2026 · 34 open · 15 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
+
+Open by severity — 17 High, 16 Medium and 1 Low (plus `SEC-05` High mitigated with hosted capture disabled by default pending kernel/egress isolation). The [R3 verification report](../SCHOLARFORGE_R3_REPORT.md) records root causes, changed files, tests, measurements and limits for each G04 and G05 finding (`91` backend cases and `20` Chromium cases passing on Windows; no deployment or push).
+
 **R2 · 14 December 2026 · 39 open · 11 verified and resolved locally · 0 partial**
 
 Open by severity — 18 High, 20 Medium and 1 Low. The [R2 verification report](../SCHOLARFORGE_R2_REPORT.md) records root causes, changed files, tests, results and limits for each G02 and G03 finding (`79` backend cases and `20` Chromium cases passing on Windows; no deployment or push).
@@ -68,10 +72,10 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| SEC-05 | High | Browser capture lacks an enforceable network boundary | 182 | code inspection | Use offline network doubles for redirects, address changes, service workers, mixed subresources and failures. Verify zero disallowed connections. | Open | — |
-| SEC-06 | Medium | Export treats partial sanitization as a trust boundary | 196 | code inspection | Test preserved safe equations, forbidden markup removal, special author/title characters and isolated offline compilation. | Open | — |
-| DOC-05 | Medium | Image validation and export disagree on file format | 708 | reproduced | Test genuine JPEG, PNG and WebP, corrupt headers, wrong extensions and oversized dimensions. Open actual DOCX media and decode every ZIP asset. | Open | — |
-| OPS-02 | High | Upload and capture limits do not bound resource use | 752 | code inspection | Use small configurable limits for parallel uploads, rejected input, capture rollback, failed pages and quota reconciliation. | Open | — |
+| SEC-05 | High | Browser capture lacks an enforceable network boundary | 182 | code inspection | Use offline network doubles for redirects, address changes, service workers, mixed subresources and failures. Verify zero disallowed connections. | Mitigated | [Hosted capture disabled by default; redirect/subresource/worker bounds in `test_r3_reliability.py`](../SCHOLARFORGE_R3_REPORT.md#sec-05) · R3 |
+| SEC-06 | Medium | Export treats partial sanitization as a trust boundary | 196 | code inspection | Test preserved safe equations, forbidden markup removal, special author/title characters and isolated offline compilation. | Verified | [DOM allowlist, JS-disabled PDF, TeX primitive strip, BibTeX escaping](../SCHOLARFORGE_R3_REPORT.md#sec-06) · R3 |
+| DOC-05 | Medium | Image validation and export disagree on file format | 708 | reproduced | Test genuine JPEG, PNG and WebP, corrupt headers, wrong extensions and oversized dimensions. Open actual DOCX media and decode every ZIP asset. | Verified | [Signature/extension match, bounded pixel decode, PNG normalization](../SCHOLARFORGE_R3_REPORT.md#doc-05) · R3 |
+| OPS-02 | High | Upload and capture limits do not bound resource use | 752 | code inspection | Use small configurable limits for parallel uploads, rejected input, capture rollback, failed pages and quota reconciliation. | Verified | [64 KiB streaming 413 bound, post-validation quota, capture storage rollback](../SCHOLARFORGE_R3_REPORT.md#ops-02) · R3 |
 
 ## G05 · Shared resource capacity
 
@@ -79,7 +83,7 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| OPS-01 | High | Expensive requests share the API event loop without a global bound | 738 | code inspection | Record peak process-tree memory, health p95, file counts and remaining processes after success, browser failure, cancellation and repeated exports on a local constrained runner. | Open | — |
+| OPS-01 | High | Expensive requests share the API event loop without a global bound | 738 | code inspection | Record peak process-tree memory, health p95, file counts and remaining processes after success, browser failure, cancellation and repeated exports on a local constrained runner. | Verified | [Global/per-user heavy slots, off-loop thread execution, lightweight preflight, diagram cache](../SCHOLARFORGE_R3_REPORT.md#ops-01) · R3 |
 
 ## G06 · Durable document identity and revision history
 

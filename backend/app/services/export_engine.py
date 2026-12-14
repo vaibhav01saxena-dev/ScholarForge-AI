@@ -1,11 +1,13 @@
 import base64
+import hashlib
 import html
+from html.parser import HTMLParser
 import io
 import json
 import re
 import textwrap
 import zipfile
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -190,8 +192,14 @@ def _render_markdown_with_math_html(md_text: str) -> str:
     return safe_html
 
 
+_DANGEROUS_TEX_PRIMITIVES = re.compile(
+    r"\\(?:write18|immediate|openout|openin|closeout|closein|input|include|catcode|read|newwrite)\b",
+    re.IGNORECASE,
+)
+
+
 def _escape_latex_preserving_math(text: str) -> str:
-    """Escape LaTeX prose while preserving $...$, $$...$$, \\(...\\), and \\[...\\]."""
+    """Escape LaTeX prose while preserving safe $...$, $$...$$, \\(...\\), and \\[...\\]."""
     combined_re = re.compile(
         r"(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|(?<!\$)\$(?!\$)[^$\n]+?\$(?!\$)|\\\(.+?\\\))"
     )
@@ -199,7 +207,7 @@ def _escape_latex_preserving_math(text: str) -> str:
     out: list[str] = []
     for idx, part in enumerate(parts):
         if idx % 2 == 1:
-            out.append(part)
+            out.append(_DANGEROUS_TEX_PRIMITIVES.sub("", part))
         else:
             out.append(escape_latex(part))
     return "".join(out)
@@ -246,11 +254,71 @@ class ExportBundle:
     unresolved_flags: int
 
 
+_ALLOWED_HTML_TAGS = {
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "strong", "em", "b", "i",
+    "code", "pre", "blockquote", "ul", "ol", "li", "table", "thead",
+    "tbody", "tr", "th", "td", "br", "hr", "sup", "sub", "span", "div",
+}
+_VOID_HTML_TAGS = {"br", "hr"}
+_DROP_CONTENT_TAGS = {"script", "style", "iframe", "object", "embed", "svg", "noscript", "template"}
+
+
+class _AllowlistHTMLSanitizer(HTMLParser):
+    """DOM-token HTML allowlist sanitizer: drops active tags, event handlers, and external links."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._out: list[str] = []
+        self._drop_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _DROP_CONTENT_TAGS:
+            self._drop_depth += 1
+            return
+        if self._drop_depth or t not in _ALLOWED_HTML_TAGS:
+            return
+        safe_attrs = ""
+        if t in {"td", "th"}:
+            for k, v in attrs:
+                if k.lower() in {"colspan", "rowspan"} and v and v.isdigit() and 1 <= int(v) <= 20:
+                    safe_attrs += f' {k.lower()}="{v}"'
+        self._out.append(f"<{t}{safe_attrs}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if self._drop_depth or t not in _VOID_HTML_TAGS:
+            return
+        self._out.append(f"<{t}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _DROP_CONTENT_TAGS:
+            if self._drop_depth > 0:
+                self._drop_depth -= 1
+            return
+        if self._drop_depth or t not in _ALLOWED_HTML_TAGS or t in _VOID_HTML_TAGS:
+            return
+        self._out.append(f"</{t}>")
+
+    def handle_data(self, data: str) -> None:
+        if not self._drop_depth:
+            self._out.append(html.escape(data, quote=False))
+
+    def handle_entityref(self, name: str) -> None:
+        if not self._drop_depth:
+            self._out.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if not self._drop_depth:
+            self._out.append(f"&#{name};")
+
+
 def sanitize_html_fragment(raw_html: str) -> str:
-    cleaned = SCRIPT_TAG_RE.sub("", raw_html)
-    cleaned = EVENT_ATTR_RE.sub("", cleaned)
-    cleaned = EXT_SRC_RE.sub(r'\1="#"', cleaned)
-    return cleaned
+    parser = _AllowlistHTMLSanitizer()
+    parser.feed(raw_html)
+    parser.close()
+    return "".join(parser._out)
 
 
 def escape_latex(text: str) -> str:
@@ -493,32 +561,54 @@ def _mermaid_to_inline_svg(mermaid_code: str) -> str:
     )
 
 
+_DIAGRAM_CACHE: OrderedDict[str, bytes] = OrderedDict()
+_DIAGRAM_CACHE_MAX = 32
+
+
 async def _rasterize_svg_to_png(svg_markup: str) -> bytes:
-    """Rasterize inline SVG to PNG via headless Chromium with external network blocked."""
+    """Rasterize inline SVG to PNG via headless Chromium with JS, workers, and network disabled."""
+    digest = hashlib.sha256(svg_markup.encode("utf-8")).hexdigest()
+    cached = _DIAGRAM_CACHE.get(digest)
+    if cached is not None:
+        _DIAGRAM_CACHE.move_to_end(digest)
+        return cached
+
     html_doc = f"<!doctype html><html><body style='margin:0;padding:8px;background:#fff'>{svg_markup}</body></html>"
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-        )
-        page = await browser.new_page(
-            viewport={"width": 1400, "height": 900},
-            device_scale_factor=2,
-        )
-        await page.route(
-            "**/*",
-            lambda route: route.abort()
-            if route.request.url.startswith(("http://", "https://"))
-            else route.continue_(),
-        )
+        browser = None
+        context = None
         try:
+            browser = await pw.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            context = await browser.new_context(
+                viewport={"width": 1400, "height": 900},
+                device_scale_factor=2,
+                java_script_enabled=False,
+                service_workers="block",
+                accept_downloads=False,
+            )
+            page = await context.new_page()
+            await page.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.url.startswith(("http://", "https://"))
+                else route.continue_(),
+            )
             await page.set_content(html_doc, wait_until="load")
             el = await page.query_selector("svg")
-            if el:
-                return await el.screenshot(type="png")
-            return await page.screenshot(type="png")
+            png = await el.screenshot(type="png") if el else await page.screenshot(type="png")
         finally:
-            await browser.close()
+            if context is not None:
+                await context.close()
+            if browser is not None:
+                await browser.close()
+
+    _DIAGRAM_CACHE[digest] = png
+    if len(_DIAGRAM_CACHE) > _DIAGRAM_CACHE_MAX:
+        _DIAGRAM_CACHE.popitem(last=False)
+    return png
 
 
 def _parse_markdown_tables(md_text: str) -> list[list[list[str]]]:
@@ -773,6 +863,7 @@ async def build_export_bundle(
     draft_id: str,
     user_id: str | None = None,
     include_branding: bool = False,
+    rasterize_diagrams: bool = True,
 ) -> ExportBundle:
     with get_db() as conn:
         if workspace_type == "project_report":
@@ -915,21 +1006,36 @@ async def build_export_bundle(
             for fig in placed:
                 shot = shots_by_id.get(fig["id"])
                 if shot and Path(shot["file_path"]).exists():
+                    raw_img = Path(shot["file_path"]).read_bytes()
+                    ext = Path(shot["file_path"]).suffix.lower() or ".png"
+                    asset_name = f"{fig['id']}{'.webp' if ext == '.webp' else '.png'}"
+                    if ext in {".jpg", ".jpeg"} and raw_img.startswith(b"\xff\xd8\xff"):
+                        try:
+                            jdoc = fitz.open(stream=raw_img, filetype="jpeg")
+                            try:
+                                raw_img = jdoc[0].get_pixmap(alpha=False).tobytes("png")
+                            finally:
+                                jdoc.close()
+                        except Exception:
+                            continue
                     global_fig_num += 1
                     images.append(
                         ExportImageAsset(
-                            filename=f"{fig['id']}.png",
+                            filename=asset_name,
                             caption=fig["caption"],
                             figure_label=f"Figure {global_fig_num}",
-                            png_bytes=Path(shot["file_path"]).read_bytes(),
+                            png_bytes=raw_img,
                         )
                     )
 
         if mermaid_code.strip():
             diagram_idx += 1
             global_fig_num += 1
-            svg = _mermaid_to_inline_svg(mermaid_code)
-            png_bytes = await _rasterize_svg_to_png(svg)
+            png_bytes = (
+                await _rasterize_svg_to_png(_mermaid_to_inline_svg(mermaid_code))
+                if rasterize_diagrams
+                else b""
+            )
             images.append(
                 ExportImageAsset(
                     filename=f"diagram_{diagram_idx}.png",
@@ -1208,18 +1314,25 @@ async def build_pdf_bytes(bundle: ExportBundle) -> bytes:
 
     async def _render_pass(html_str: str) -> bytes:
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-        )
-            page = await browser.new_page()
-            await page.route(
-                "**/*",
-                lambda route: route.abort()
-                if route.request.url.startswith(("http://", "https://"))
-                else route.continue_(),
-            )
+            browser = None
+            context = None
             try:
+                browser = await pw.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+                )
+                context = await browser.new_context(
+                    java_script_enabled=False,
+                    service_workers="block",
+                    accept_downloads=False,
+                )
+                page = await context.new_page()
+                await page.route(
+                    "**/*",
+                    lambda route: route.abort()
+                    if route.request.url.startswith(("http://", "https://"))
+                    else route.continue_(),
+                )
                 await page.set_content(html_str, wait_until="load")
                 return await page.pdf(
                     format=pdf_format,
@@ -1235,7 +1348,10 @@ async def build_pdf_bytes(bundle: ExportBundle) -> bytes:
                     print_background=True,
                 )
             finally:
-                await browser.close()
+                if context is not None:
+                    await context.close()
+                if browser is not None:
+                    await browser.close()
 
     if bundle.venue_format == "ieee":
         return await _render_pass(_render_pdf_html(bundle, toc_pages=None))

@@ -63,8 +63,11 @@ def _seed_project_with_evidence(client: TestClient) -> str:
     )
 
     # Attach a valid PNG screenshot
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
-    client.post(
+    import fitz
+
+    pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
+    png_bytes = pix.tobytes("png")
+    up_res = client.post(
         "/api/v1/screenshots/upload",
         data={
             "title": "Workspace UI",
@@ -74,6 +77,7 @@ def _seed_project_with_evidence(client: TestClient) -> str:
         },
         files={"file": ("ui.png", png_bytes, "image/png")},
     )
+    assert up_res.status_code == 201
     return project_id
 
 

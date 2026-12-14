@@ -1,13 +1,16 @@
+import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+import anyio
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 
 from app.core.auth import AuthUser, get_current_user
 from app.core.config import settings
+from app.core.resources import acquire_heavy_slot, read_upload_bounded
 from app.db.database import ensure_storage_dirs, get_db
 from app.services.usage_limits import check_and_consume_upload_quota, check_storage_quota
 from app.schemas.models import (
@@ -79,16 +82,17 @@ async def upload_reference_pdf(
     workspace_scope: WorkspaceScope = Form(default="shared"),
     user: AuthUser = Depends(get_current_user),
 ) -> ReferenceDocumentResponse:
-    check_and_consume_upload_quota(user.id)
     ensure_storage_dirs()
     original_name = sanitize_filename(file.filename or "reference.pdf", "reference.pdf")
-    raw_bytes = await file.read()
-    check_storage_quota(user.id, len(raw_bytes))
+    raw_bytes = await read_upload_bounded(file, settings.max_pdf_size_bytes, "reference PDF")
 
     try:
         validate_pdf_bytes(raw_bytes, original_name, settings.max_pdf_size_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    check_storage_quota(user.id, len(raw_bytes))
+    check_and_consume_upload_quota(user.id)
 
     ref_id = f"ref_{uuid4().hex[:12]}"
     stored_name = f"{ref_id}_{original_name}"
@@ -97,7 +101,17 @@ async def upload_reference_pdf(
     dest_path.write_bytes(raw_bytes)
 
     try:
-        profile, previews = analyze_pdf(dest_path)
+        async with acquire_heavy_slot(user.id, "PDF analysis"):
+            profile, previews = await asyncio.wait_for(
+                anyio.to_thread.run_sync(analyze_pdf, dest_path),
+                timeout=settings.heavy_operation_timeout_seconds,
+            )
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except TimeoutError as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=504, detail="PDF analysis timed out.") from exc
     except ValueError as exc:
         dest_path.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail=str(exc)) from exc

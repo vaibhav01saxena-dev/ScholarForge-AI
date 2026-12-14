@@ -45,6 +45,9 @@ def test_ssrf_and_github_url_validation():
 
 
 def test_website_capture_playwright_and_screenshot_crud(client: TestClient, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "allow_website_capture", True)
     project_id = _create_project(client, "project_report")
 
     # Reject without authorization

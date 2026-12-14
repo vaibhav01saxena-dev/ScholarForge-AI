@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 
 from app.core.auth import AuthUser, get_current_user
 from app.core.config import settings
+from app.core.resources import read_upload_bounded
 from app.db.database import ensure_storage_dirs, get_db
 from app.services.usage_limits import check_and_consume_upload_quota, check_storage_quota
 from app.schemas.models import (
@@ -244,7 +245,6 @@ async def upload_supporting_doc(
     notes: str = Form(default=""),
     user: AuthUser = Depends(get_current_user),
 ) -> SupportingDocResponse:
-    check_and_consume_upload_quota(user.id)
     with get_db() as conn:
         project_row = conn.execute(
             "SELECT workspace_type FROM projects WHERE id = ? AND user_id = ?",
@@ -262,16 +262,13 @@ async def upload_supporting_doc(
             detail=f"Unsupported supporting file type '{ext}'. Allowed: {', '.join(sorted(ALLOWED_SUPPORTING_EXTS))}",
         )
 
-    raw_bytes = await file.read()
-    check_storage_quota(user.id, len(raw_bytes))
+    raw_bytes = await read_upload_bounded(
+        file, settings.max_supporting_size_bytes, "supporting file"
+    )
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded supporting file is empty.")
-    if len(raw_bytes) > settings.max_supporting_size_bytes:
-        max_mb = settings.max_supporting_size_bytes // (1024 * 1024)
-        raise HTTPException(
-            status_code=400,
-            detail=f"Supporting file exceeds maximum size of {max_mb} MB.",
-        )
+    check_storage_quota(user.id, len(raw_bytes))
+    check_and_consume_upload_quota(user.id)
 
     doc_id = f"sup_{uuid4().hex[:12]}"
     stored_name = f"{doc_id}_{original_name}"

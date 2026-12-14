@@ -1,8 +1,10 @@
 from dataclasses import dataclass
 from pathlib import Path
+import struct
 from urllib.parse import urljoin, urlparse
 from uuid import uuid4
 
+import fitz
 from playwright.async_api import async_playwright
 
 from app.core.config import settings
@@ -30,7 +32,41 @@ class CapturedPageResult:
     file_size: int
 
 
-def validate_image_upload(data: bytes, filename: str, max_bytes: int) -> str:
+def _webp_dimensions(data: bytes) -> tuple[int, int]:
+    """Parse width/height from a RIFF WEBP container (VP8X, VP8L, or VP8)."""
+    if len(data) < 30 or not (data.startswith(b"RIFF") and data[8:12] == b"WEBP"):
+        raise ValueError("Corrupt WEBP header.")
+    chunk_type = data[12:16]
+    if chunk_type == b"VP8X" and len(data) >= 30:
+        w = 1 + int.from_bytes(data[24:27], "little")
+        h = 1 + int.from_bytes(data[27:30], "little")
+        return w, h
+    if chunk_type == b"VP8L" and len(data) >= 25:
+        bits = int.from_bytes(data[21:25], "little")
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    if chunk_type == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+        w, h = struct.unpack("<HH", data[26:30])
+        return w & 0x3FFF, h & 0x3FFF
+    raise ValueError("Unsupported or corrupt WEBP bitstream.")
+
+
+def _check_dimensions(width: int, height: int) -> None:
+    if width <= 0 or height <= 0:
+        raise ValueError("Image dimensions must be positive.")
+    if width > settings.max_image_dimension or height > settings.max_image_dimension:
+        raise ValueError(
+            f"Image dimensions ({width}x{height}) exceed maximum {settings.max_image_dimension}px."
+        )
+    if width * height > settings.max_image_pixels:
+        raise ValueError(
+            f"Image pixel count ({width * height}) exceeds maximum {settings.max_image_pixels} pixels."
+        )
+
+
+def validate_and_normalize_image_upload(
+    data: bytes, filename: str, max_bytes: int
+) -> tuple[str, bytes]:
+    """Validate signature-to-extension match, decode bounds, and normalize to canonical PNG when supported."""
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_IMAGE_EXTS:
         raise ValueError(
@@ -39,21 +75,47 @@ def validate_image_upload(data: bytes, filename: str, max_bytes: int) -> str:
     if not data:
         raise ValueError("Uploaded image file is empty.")
     if len(data) > max_bytes:
-        max_mb = max_bytes // (1024 * 1024)
+        max_mb = max(1, max_bytes // (1024 * 1024))
         raise ValueError(f"Image exceeds maximum size of {max_mb} MB.")
 
     is_png = data.startswith(b"\x89PNG\r\n\x1a\n")
     is_jpeg = data.startswith(b"\xff\xd8\xff")
-    is_webp = data.startswith(b"RIFF") and data[8:12] == b"WEBP"
-    if not (is_png or is_jpeg or is_webp):
-        raise ValueError("File does not match a valid PNG, JPEG, or WEBP signature.")
+    is_webp = len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP"
 
-    return {
-        ".png": "image/png",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-    }[ext]
+    if ext == ".png" and not is_png:
+        raise ValueError("File extension .png does not match PNG image contents.")
+    if ext in {".jpg", ".jpeg"} and not is_jpeg:
+        raise ValueError("File extension does not match JPEG image contents.")
+    if ext == ".webp" and not is_webp:
+        raise ValueError("File extension .webp does not match WEBP image contents.")
+
+    if is_webp:
+        w, h = _webp_dimensions(data)
+        _check_dimensions(w, h)
+        return "image/webp", data
+
+    fmt = "png" if is_png else "jpeg"
+    try:
+        doc = fitz.open(stream=data, filetype=fmt)
+        try:
+            if len(doc) < 1:
+                raise ValueError("Image contains no frames.")
+            pix = doc[0].get_pixmap(alpha=False)
+            _check_dimensions(pix.width, pix.height)
+            png_bytes = pix.tobytes("png")
+        finally:
+            doc.close()
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"Corrupt or unreadable image file: {exc}") from exc
+
+    return "image/png", png_bytes
+
+
+def validate_image_upload(data: bytes, filename: str, max_bytes: int) -> str:
+    mime_type, _ = validate_and_normalize_image_upload(data, filename, max_bytes)
+    return mime_type
 
 
 async def capture_website_pages(
@@ -101,41 +163,72 @@ async def capture_website_pages(
     results: list[CapturedPageResult] = []
 
     async with async_playwright() as pw:
-        browser = await pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-        )
-        context = await browser.new_context(
-            viewport={"width": 1440, "height": 900},
-            ignore_https_errors=False,
-        )
-
-        # Block cross-origin navigations, unsafe redirects, and private-network subresources
-        async def _route_handler(route):
-            req = route.request
-            req_parsed = urlparse(req.url)
-            if req_parsed.scheme not in {"http", "https", "data", "blob"}:
-                await route.abort()
-                return
-            if req.is_navigation_request():
-                if f"{req_parsed.scheme}://{req_parsed.netloc}" != origin:
-                    await route.abort()
-                    return
-            elif req_parsed.scheme in {"http", "https"} and not skip_ssrf_check:
-                try:
-                    validate_public_http_url(req.url)
-                except ValueError:
-                    await route.abort()
-                    return
-            await route.continue_()
-
-        await context.route("**/*", _route_handler)
-
+        browser = None
+        context = None
         try:
+            browser = await pw.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            context = await browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                ignore_https_errors=False,
+                service_workers="block",
+                accept_downloads=False,
+            )
+
+            # Block cross-origin navigations, unsafe redirects, workers, and private-network subresources
+            async def _route_handler(route):
+                req = route.request
+                req_parsed = urlparse(req.url)
+                if req_parsed.scheme not in {"http", "https", "data", "blob"}:
+                    await route.abort()
+                    return
+                if req.resource_type in {"websocket", "eventsource", "manifest"}:
+                    await route.abort()
+                    return
+                if req.is_navigation_request():
+                    if f"{req_parsed.scheme}://{req_parsed.netloc}" != origin:
+                        await route.abort()
+                        return
+                    if req_parsed.scheme in {"http", "https"} and not skip_ssrf_check:
+                        try:
+                            validate_public_http_url(req.url)
+                        except ValueError:
+                            await route.abort()
+                            return
+                    try:
+                        resp = await route.fetch(max_redirects=0)
+                        if 300 <= resp.status < 400:
+                            loc = resp.headers.get("location", "")
+                            target = urljoin(req.url, loc) if loc else ""
+                            t_parsed = urlparse(target)
+                            if f"{t_parsed.scheme}://{t_parsed.netloc}" != origin:
+                                await route.abort()
+                                return
+                            if t_parsed.scheme in {"http", "https"} and not skip_ssrf_check:
+                                validate_public_http_url(target)
+                        await route.fulfill(response=resp)
+                    except Exception:
+                        await route.abort()
+                    return
+                if req_parsed.scheme in {"http", "https"} and not skip_ssrf_check:
+                    try:
+                        validate_public_http_url(req.url)
+                    except ValueError:
+                        await route.abort()
+                        return
+                await route.continue_()
+
+            await context.route("**/*", _route_handler)
+
             idx = 0
-            while idx < len(queue) and len(results) < bounded_max:
+            attempts = 0
+            max_attempts = bounded_max * 2
+            while idx < len(queue) and len(results) < bounded_max and attempts < max_attempts:
                 target_url = queue[idx]
                 idx += 1
+                attempts += 1
 
                 page = await context.new_page()
                 try:
@@ -211,6 +304,10 @@ async def capture_website_pages(
                         safe_slug = f"{safe_slug}.png"
                     file_path = dest_dir / safe_slug
                     await page.screenshot(path=str(file_path), full_page=False)
+                    shot_size = file_path.stat().st_size
+                    if shot_size > settings.max_screenshot_size_bytes:
+                        file_path.unlink(missing_ok=True)
+                        continue
 
                     results.append(
                         CapturedPageResult(
@@ -223,7 +320,7 @@ async def capture_website_pages(
                             content_excerpt=excerpt,
                             stored_filename=safe_slug,
                             file_path=file_path,
-                            file_size=file_path.stat().st_size,
+                            file_size=shot_size,
                         )
                     )
                 except Exception:
@@ -231,8 +328,10 @@ async def capture_website_pages(
                 finally:
                     await page.close()
         finally:
-            await context.close()
-            await browser.close()
+            if context is not None:
+                await context.close()
+            if browser is not None:
+                await browser.close()
 
     if not results:
         raise ValueError(

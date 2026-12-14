@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 
 from app.core.auth import AuthUser, get_current_user
 from app.core.config import settings
+from app.core.resources import read_upload_bounded
 from app.db.database import ensure_storage_dirs, get_db
 from app.services.pdf_analyzer import sanitize_filename, validate_pdf_bytes
 from app.services.security import clean_untrusted_text
@@ -204,7 +205,6 @@ async def upload_citation_pdf(
     user: AuthUser = Depends(get_current_user),
 ) -> CitationResponse:
     """Attach an authorized full-text PDF to a saved citation and extract bounded excerpts."""
-    check_and_consume_upload_quota(user.id)
     ensure_storage_dirs()
 
     with get_db() as conn:
@@ -216,12 +216,14 @@ async def upload_citation_pdf(
         raise HTTPException(status_code=404, detail="Citation not found.")
 
     original_name = sanitize_filename(file.filename or "paper.pdf", "paper.pdf")
-    raw_bytes = await file.read()
-    check_storage_quota(user.id, len(raw_bytes))
+    raw_bytes = await read_upload_bounded(file, settings.max_pdf_size_bytes, "citation PDF")
     try:
         validate_pdf_bytes(raw_bytes, original_name, settings.max_pdf_size_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    check_storage_quota(user.id, len(raw_bytes))
+    check_and_consume_upload_quota(user.id)
 
     dest_dir = settings.uploads_dir / "citations" / user.id
     dest_dir.mkdir(parents=True, exist_ok=True)

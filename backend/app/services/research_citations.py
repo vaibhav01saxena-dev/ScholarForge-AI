@@ -298,9 +298,27 @@ def format_in_text_citation(idx: int, citation: dict, style: str) -> str:
     return f"[{idx}]"
 
 
+def escape_bibtex(value: object) -> str:
+    """Escape special TeX/BibTeX characters in untrusted bibliography metadata."""
+    text = str(value or "")
+    replacements = {
+        "\\": r"\textbackslash{}",
+        "{": r"\{",
+        "}": r"\}",
+        "$": r"\$",
+        "%": r"\%",
+        "&": r"\&",
+        "#": r"\#",
+        "_": r"\_",
+        "~": r"\textasciitilde{}",
+        "^": r"\textasciicircum{}",
+    }
+    return "".join(replacements.get(ch, ch) for ch in text)
+
+
 def format_bibliography_entry(idx: int, citation: dict, style: str) -> str:
     authors = json.loads(citation["authors_json"]) if isinstance(citation.get("authors_json"), str) else citation.get("authors", [])
-    author_str = ", ".join(authors) if authors else "Unknown Author"
+    author_str = ", ".join(str(a) for a in authors) if authors else "Unknown Author"
     year = citation.get("year") or "n.d."
     title = citation["title"]
     venue = citation.get("venue") or ""
@@ -311,14 +329,15 @@ def format_bibliography_entry(idx: int, citation: dict, style: str) -> str:
         venue_part = f" *{venue}*." if venue else ""
         return f"{author_str} ({year}). {title}.{venue_part}{doi_part}"
     if style == "bibtex":
-        key = citation.get("citation_key") or f"ref{idx}"
+        raw_key = str(citation.get("citation_key") or f"ref{idx}")
+        key = re.sub(r"[^A-Za-z0-9_:-]", "", raw_key) or f"ref{idx}"
         return (
             f"@article{{{key},\n"
-            f"  author = {{{author_str}}},\n"
-            f"  title = {{{title}}},\n"
-            f"  journal = {{{venue}}},\n"
-            f"  year = {{{year}}},\n"
-            f"  doi = {{{doi}}}\n"
+            f"  author = {{{escape_bibtex(author_str)}}},\n"
+            f"  title = {{{escape_bibtex(title)}}},\n"
+            f"  journal = {{{escape_bibtex(venue)}}},\n"
+            f"  year = {{{escape_bibtex(year)}}},\n"
+            f"  doi = {{{escape_bibtex(doi)}}}\n"
             f"}}"
         )
     if style == "lncs":

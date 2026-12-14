@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     max_repo_extracted_bytes: int = 60 * 1024 * 1024  # 60 MB
     max_repo_files: int = 2000
     max_capture_pages: int = 8
+    max_image_pixels: int = 16_000_000
+    max_image_dimension: int = 6000
+    allow_website_capture: bool = False
+    heavy_task_concurrency: int = 1
+    heavy_task_per_user: int = 1
+    heavy_task_wait_seconds: float = 2.0
+    heavy_operation_timeout_seconds: float = 60.0
 
     # Supabase Auth & future storage/DB
     supabase_url: str = ""
