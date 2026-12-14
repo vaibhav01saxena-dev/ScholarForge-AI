@@ -70,14 +70,25 @@ def _fetch_paper_response(draft_id: str, user_id: str) -> PaperDraftResponse:
             error_message=s["error_message"],
             prompt_tokens=s["prompt_tokens"],
             completion_tokens=s["completion_tokens"],
+            revision=int(s["revision"]) if "revision" in s.keys() else 1,
             updated_at=s["updated_at"],
         )
         for s in sec_rows
     ]
 
+    with get_db() as conn:
+        proj_row = conn.execute(
+            "SELECT title FROM projects WHERE id = ?", (draft["project_id"],)
+        ).fetchone()
+    eff_title = (draft["title"] if "title" in draft.keys() and draft["title"] else None) or (
+        proj_row["title"] if proj_row else ""
+    )
+
     return PaperDraftResponse(
         id=draft["id"],
         project_id=draft["project_id"],
+        title=eff_title,
+        revision=int(draft["revision"]) if "revision" in draft.keys() else 1,
         status=draft["status"],
         venue_format=draft["venue_format"],
         citation_style=draft["citation_style"],
@@ -134,7 +145,9 @@ async def _run_paper_loop(
         for sec in draft_data.sections:
             if not sec.include_in_paper:
                 continue
-            if only_failed and sec.status != "failed":
+            if (only_failed and sec.status != "failed") or (
+                not only_failed and sec.status == "completed" and sec.content_markdown.strip()
+            ):
                 if sec.status == "completed" and sec.content_markdown.strip():
                     s_txt = summarize_section_deterministically(sec.title, sec.content_markdown)
                     if s_txt:
@@ -202,13 +215,14 @@ async def _run_paper_loop(
                 )
 
             with get_db() as conn:
-                conn.execute(
+                upd = conn.execute(
                     """
                     UPDATE paper_sections
                     SET status = ?, content_markdown = ?, data_table_markdown = ?,
                         mermaid_chart = ?, missing_flags_json = ?, error_message = ?,
-                        prompt_tokens = ?, completion_tokens = ?, updated_at = ?
-                    WHERE id = ?
+                        prompt_tokens = ?, completion_tokens = ?, revision = revision + 1,
+                        updated_at = ?
+                    WHERE id = ? AND revision = ?
                     """,
                     (
                         result["status"],
@@ -221,7 +235,17 @@ async def _run_paper_loop(
                         result["completion_tokens"],
                         _now_iso(),
                         sec.id,
+                        sec.revision,
                     ),
+                )
+            if upd.rowcount == 0 and result["content_markdown"].strip():
+                save_section_version(
+                    "research_paper",
+                    draft_id,
+                    sec.id,
+                    result["content_markdown"],
+                    "Background generation (preserved newer manual edit)",
+                    user_id=user_id,
                 )
             _recompute_paper_totals(draft_id)
 
@@ -336,14 +360,19 @@ def update_paper_outline(
 ) -> PaperDraftResponse:
     with get_db() as conn:
         existing = conn.execute(
-            "SELECT id FROM paper_drafts WHERE id = ? AND user_id = ?",
+            "SELECT id, revision FROM paper_drafts WHERE id = ? AND user_id = ?",
             (draft_id, user.id),
         ).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Research paper draft not found.")
+        if payload.expected_revision is not None and int(existing["revision"]) != payload.expected_revision:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This paper draft changed in another tab or job. Reload before saving.",
+            )
 
         now = _now_iso()
-        updates: dict[str, object] = {"updated_at": now}
+        updates: dict[str, object] = {"updated_at": now, "revision": int(existing["revision"]) + 1}
         for field in (
             "venue_format",
             "citation_style",
@@ -419,7 +448,12 @@ async def start_paper_generation(
     payload: ReportGenerateRequest | None = None,
     user: AuthUser = Depends(get_current_user),
 ) -> PaperDraftResponse:
-    _fetch_paper_response(draft_id, user.id)
+    current = _fetch_paper_response(draft_id, user.id)
+    if payload and payload.expected_revision is not None and current.revision != payload.expected_revision:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Paper revision changed before generation started. Reload and review before continuing.",
+        )
     if draft_id in _ACTIVE_PAPER_TASKS and not _ACTIVE_PAPER_TASKS[draft_id].done():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -427,15 +461,33 @@ async def start_paper_generation(
         )
     check_and_consume_generation_quota(user.id)
 
+    overwrite = bool(payload.overwrite_existing) if payload else False
+    for sec in current.sections:
+        if sec.include_in_paper and sec.content_markdown.strip() and (overwrite or sec.status != "completed"):
+            save_section_version(
+                "research_paper",
+                draft_id,
+                sec.id,
+                sec.content_markdown,
+                "Before full generation",
+                user_id=user.id,
+            )
+
     with get_db() as conn:
         conn.execute(
-            "UPDATE paper_drafts SET status = 'generating', cancel_requested = 0, updated_at = ? WHERE id = ? AND user_id = ?",
+            "UPDATE paper_drafts SET status = 'generating', cancel_requested = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND user_id = ?",
             (_now_iso(), draft_id, user.id),
         )
-        conn.execute(
-            "UPDATE paper_sections SET status = 'pending', error_message = '' WHERE draft_id = ? AND include_in_paper = 1",
-            (draft_id,),
-        )
+        if overwrite:
+            conn.execute(
+                "UPDATE paper_sections SET status = 'pending', error_message = '' WHERE draft_id = ? AND include_in_paper = 1",
+                (draft_id,),
+            )
+        else:
+            conn.execute(
+                "UPDATE paper_sections SET status = 'pending', error_message = '' WHERE draft_id = ? AND include_in_paper = 1 AND (status != 'completed' OR TRIM(content_markdown) = '')",
+                (draft_id,),
+            )
 
     provider = payload.provider if payload else None
     task = asyncio.create_task(
@@ -560,15 +612,25 @@ def update_paper_section_content(
     _fetch_paper_response(draft_id, user.id)
     with get_db() as conn:
         row = conn.execute(
-            "SELECT content_markdown FROM paper_sections WHERE id = ? AND draft_id = ?",
+            "SELECT content_markdown, revision FROM paper_sections WHERE id = ? AND draft_id = ?",
             (section_id, draft_id),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Section not found.")
+        if payload.expected_revision is not None and int(row["revision"]) != payload.expected_revision:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This section was updated in another session or background job. Reload to avoid overwriting.",
+            )
         old_md = row["content_markdown"]
+        now = _now_iso()
         conn.execute(
-            "UPDATE paper_sections SET content_markdown = ?, updated_at = ? WHERE id = ?",
-            (payload.content_markdown, _now_iso(), section_id),
+            "UPDATE paper_sections SET content_markdown = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+            (payload.content_markdown, now, section_id),
+        )
+        conn.execute(
+            "UPDATE paper_drafts SET revision = revision + 1, updated_at = ? WHERE id = ?",
+            (now, draft_id),
         )
     if old_md.strip() and old_md != payload.content_markdown:
         save_section_version(

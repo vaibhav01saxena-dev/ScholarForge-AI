@@ -76,7 +76,9 @@ def _query_saved_documents(
         if workspace_type in (None, "project_report"):
             rep_rows = conn.execute(
                 """
-                SELECT d.id AS draft_id, d.project_id, p.title, d.status, d.updated_at,
+                SELECT d.id AS draft_id, d.project_id,
+                       COALESCE(NULLIF(d.title, ''), p.title) AS title,
+                       d.status, d.updated_at,
                        (SELECT COUNT(*) FROM report_chapters c WHERE c.draft_id = d.id AND c.include_in_report = 1) AS total_sec,
                        (SELECT COUNT(*) FROM report_chapters c WHERE c.draft_id = d.id AND c.include_in_report = 1 AND c.status = 'completed') AS done_sec
                 FROM report_drafts d
@@ -103,7 +105,9 @@ def _query_saved_documents(
         if workspace_type in (None, "research_paper"):
             pap_rows = conn.execute(
                 """
-                SELECT d.id AS draft_id, d.project_id, p.title, d.status, d.updated_at,
+                SELECT d.id AS draft_id, d.project_id,
+                       COALESCE(NULLIF(d.title, ''), p.title) AS title,
+                       d.status, d.updated_at,
                        (SELECT COUNT(*) FROM paper_sections s WHERE s.draft_id = d.id AND s.include_in_paper = 1) AS total_sec,
                        (SELECT COUNT(*) FROM paper_sections s WHERE s.draft_id = d.id AND s.include_in_paper = 1 AND s.status = 'completed') AS done_sec
                 FROM paper_drafts d
@@ -149,19 +153,15 @@ def rename_saved_document(
     table = "report_drafts" if workspace_type == "project_report" else "paper_drafts"
     with get_db() as conn:
         row = conn.execute(
-            f"SELECT project_id FROM {table} WHERE id = ? AND user_id = ?",
+            f"SELECT id FROM {table} WHERE id = ? AND user_id = ?",
             (draft_id, user.id),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Draft not found.")
         now = _now_iso()
         conn.execute(
-            "UPDATE projects SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-            (payload.title.strip(), now, row["project_id"], user.id),
-        )
-        conn.execute(
-            f"UPDATE {table} SET updated_at = ? WHERE id = ? AND user_id = ?",
-            (now, draft_id, user.id),
+            f"UPDATE {table} SET title = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND user_id = ?",
+            (payload.title.strip(), now, draft_id, user.id),
         )
     docs = _query_saved_documents(user.id, workspace_type)
     found = next((d for d in docs if d.draft_id == draft_id), None)
@@ -182,21 +182,28 @@ def duplicate_saved_document(
     with get_db() as conn:
         if workspace_type == "project_report":
             d = conn.execute(
-                "SELECT * FROM report_drafts WHERE id = ? AND user_id = ?",
+                """
+                SELECT d.*, p.title AS project_title
+                FROM report_drafts d INNER JOIN projects p ON p.id = d.project_id
+                WHERE d.id = ? AND d.user_id = ?
+                """,
                 (draft_id, user.id),
             ).fetchone()
             if not d:
                 raise HTTPException(status_code=404, detail="Report draft not found.")
+            base_title = (d["title"] or d["project_title"] or "Untitled Project Report").strip()
+            copy_title = f"{base_title} (Copy)"
+            copy_status = "partial_failure" if d["status"] == "generating" else d["status"]
             conn.execute(
                 """
                 INSERT INTO report_drafts (
-                    id, user_id, project_id, status, tone, target_pages, content_length,
+                    id, user_id, project_id, title, revision, status, tone, target_pages, content_length,
                     writing_sample, missing_info_json, total_prompt_tokens,
                     total_completion_tokens, cancel_requested, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
-                    new_draft_id, user.id, d["project_id"], d["status"], d["tone"],
+                    new_draft_id, user.id, d["project_id"], copy_title, copy_status, d["tone"],
                     d["target_pages"], d["content_length"], d["writing_sample"],
                     d["missing_info_json"], d["total_prompt_tokens"],
                     d["total_completion_tokens"], now, now,
@@ -204,40 +211,48 @@ def duplicate_saved_document(
             )
             chs = conn.execute("SELECT * FROM report_chapters WHERE draft_id = ?", (draft_id,)).fetchall()
             for c in chs:
+                ch_status = "failed" if c["status"] == "generating" else c["status"]
                 conn.execute(
                     """
                     INSERT INTO report_chapters (
                         id, draft_id, order_index, section_key, title, include_in_report,
                         status, content_markdown, mermaid_diagram, placed_screenshots_json,
-                        missing_flags_json, error_message, prompt_tokens, completion_tokens, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        missing_flags_json, error_message, prompt_tokens, completion_tokens, revision, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     """,
                     (
                         f"chp_{uuid4().hex[:12]}", new_draft_id, c["order_index"],
                         c["section_key"], c["title"], c["include_in_report"],
-                        c["status"], c["content_markdown"], c["mermaid_diagram"],
+                        ch_status, c["content_markdown"], c["mermaid_diagram"],
                         c["placed_screenshots_json"], c["missing_flags_json"],
                         c["error_message"], c["prompt_tokens"], c["completion_tokens"], now,
                     ),
                 )
         else:
             d = conn.execute(
-                "SELECT * FROM paper_drafts WHERE id = ? AND user_id = ?",
+                """
+                SELECT d.*, p.title AS project_title
+                FROM paper_drafts d INNER JOIN projects p ON p.id = d.project_id
+                WHERE d.id = ? AND d.user_id = ?
+                """,
                 (draft_id, user.id),
             ).fetchone()
             if not d:
                 raise HTTPException(status_code=404, detail="Paper draft not found.")
+            base_title = (d["title"] or d["project_title"] or "Untitled Research Paper").strip()
+            copy_title = f"{base_title} (Copy)"
+            copy_status = "partial_failure" if d["status"] == "generating" else d["status"]
             conn.execute(
                 """
                 INSERT INTO paper_drafts (
-                    id, user_id, project_id, status, venue_format, citation_style,
+                    id, user_id, project_id, title, revision, status, venue_format, citation_style,
                     research_questions, datasets, experimental_methodology, user_results,
                     keywords, ai_disclosure, missing_info_json, total_prompt_tokens,
                     total_completion_tokens, cancel_requested, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
-                    new_draft_id, user.id, d["project_id"], d["status"], d["venue_format"],
+                    new_draft_id, user.id, d["project_id"], copy_title, copy_status, d["venue_format"],
                     d["citation_style"], d["research_questions"], d["datasets"],
                     d["experimental_methodology"], d["user_results"], d["keywords"],
                     d["ai_disclosure"], d["missing_info_json"], d["total_prompt_tokens"],
@@ -246,18 +261,19 @@ def duplicate_saved_document(
             )
             secs = conn.execute("SELECT * FROM paper_sections WHERE draft_id = ?", (draft_id,)).fetchall()
             for s in secs:
+                sec_status = "failed" if s["status"] == "generating" else s["status"]
                 conn.execute(
                     """
                     INSERT INTO paper_sections (
                         id, draft_id, order_index, section_key, title, include_in_paper,
                         status, content_markdown, data_table_markdown, mermaid_chart,
-                        missing_flags_json, error_message, prompt_tokens, completion_tokens, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        missing_flags_json, error_message, prompt_tokens, completion_tokens, revision, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     """,
                     (
                         f"psc_{uuid4().hex[:12]}", new_draft_id, s["order_index"],
                         s["section_key"], s["title"], s["include_in_paper"],
-                        s["status"], s["content_markdown"], s["data_table_markdown"],
+                        sec_status, s["content_markdown"], s["data_table_markdown"],
                         s["mermaid_chart"], s["missing_flags_json"], s["error_message"],
                         s["prompt_tokens"], s["completion_tokens"], now,
                     ),
@@ -284,6 +300,10 @@ def delete_saved_document(
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Draft not found.")
+        conn.execute(
+            "DELETE FROM section_versions WHERE workspace_type = ? AND draft_id = ? AND user_id = ?",
+            (workspace_type, draft_id, user.id),
+        )
         conn.execute(
             f"DELETE FROM {table} WHERE id = ? AND user_id = ?",
             (draft_id, user.id),

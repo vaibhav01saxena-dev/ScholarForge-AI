@@ -302,6 +302,22 @@ def init_db(db_path: Path | None = None) -> None:
             conn.execute(
                 "ALTER TABLE paper_citations ADD COLUMN full_text_excerpt TEXT NOT NULL DEFAULT ''"
             )
+        if "pdf_path" not in cit_cols:
+            conn.execute(
+                "ALTER TABLE paper_citations ADD COLUMN pdf_path TEXT NOT NULL DEFAULT ''"
+            )
+
+        for tbl in ("report_drafts", "paper_drafts"):
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            if "title" not in cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+            if "revision" not in cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+
+        for tbl in ("report_chapters", "paper_sections"):
+            cols = {r[1] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+            if "revision" not in cols:
+                conn.execute(f"ALTER TABLE {tbl} ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
         conn.commit()
 
     recover_interrupted_generations(db_path)

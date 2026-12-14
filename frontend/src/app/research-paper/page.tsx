@@ -57,7 +57,14 @@ import {
 import { cn } from "@/lib/utils";
 
 export default function ResearchPaperPage() {
-  const [activeProjectId, setActiveProjectId] = React.useState<string | null>(null);
+  const [activeProjectId, setActiveProjectId] = React.useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return new URLSearchParams(window.location.search).get("projectId");
+  });
+  const [requestedDraftId, setRequestedDraftId] = React.useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return new URLSearchParams(window.location.search).get("draftId");
+  });
   const [activeStep, setActiveStep] = React.useState<string>("details");
   const [hasTitle, setHasTitle] = React.useState(false);
   const [hasRefs, setHasRefs] = React.useState(false);
@@ -76,6 +83,7 @@ export default function ResearchPaperPage() {
   const [aiStatus, setAiStatus] = React.useState<AIStatusResponse | null>(null);
   const [provider, setProvider] = React.useState<"auto" | "gemini" | "openai">("auto");
   const [draft, setDraft] = React.useState<PaperDraftRecord | null>(null);
+  const [outlineDirty, setOutlineDirty] = React.useState(false);
   const [activeSectionId, setActiveSectionId] = React.useState<string | null>(null);
   const [sectionMarkdown, setSectionMarkdown] = React.useState("");
   const [busyAction, setBusyAction] = React.useState<string | null>(null);
@@ -85,6 +93,7 @@ export default function ResearchPaperPage() {
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
   const editorRef = React.useRef<HTMLTextAreaElement>(null);
+  const loadSeqRef = React.useRef(0);
 
   React.useEffect(() => {
     getAIStatus()
@@ -94,9 +103,11 @@ export default function ResearchPaperPage() {
 
   const syncDraftState = React.useCallback((nextDraft: PaperDraftRecord | null) => {
     setDraft(nextDraft);
+    setOutlineDirty(false);
     if (!nextDraft) {
       setActiveSectionId(null);
       setSectionMarkdown("");
+      setValidation(null);
       return;
     }
     setVenueFormat(nextDraft.venue_format);
@@ -115,18 +126,49 @@ export default function ResearchPaperPage() {
     });
   }, []);
 
+  const handleActiveProjectChange = React.useCallback(
+    (projectId: string | null) => {
+      loadSeqRef.current += 1;
+      setActiveProjectId(projectId);
+      setRequestedDraftId(null);
+      syncDraftState(null);
+      setErrorMsg(null);
+      setStatusMsg(null);
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        if (projectId) url.searchParams.set("projectId", projectId);
+        else url.searchParams.delete("projectId");
+        url.searchParams.delete("draftId");
+        window.history.replaceState({}, "", url.pathname + url.search);
+      }
+    },
+    [syncDraftState]
+  );
+
   React.useEffect(() => {
     if (!activeProjectId) return;
+    const seq = ++loadSeqRef.current;
     let active = true;
-    getLatestPaperDraft(activeProjectId)
+    const loader = requestedDraftId
+      ? getPaperDraft(requestedDraftId).catch(() => getLatestPaperDraft(activeProjectId))
+      : getLatestPaperDraft(activeProjectId);
+    loader
       .then((d) => {
-        if (active) syncDraftState(d);
+        if (!active || seq !== loadSeqRef.current) return;
+        if (d && d.project_id !== activeProjectId) {
+          syncDraftState(null);
+          return;
+        }
+        syncDraftState(d);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!active || seq !== loadSeqRef.current) return;
+        setErrorMsg(err instanceof Error ? err.message : "Unable to load research paper draft.");
+      });
     return () => {
       active = false;
     };
-  }, [activeProjectId, syncDraftState]);
+  }, [activeProjectId, requestedDraftId, syncDraftState]);
 
   const activeSectionIdRef = React.useRef<string | null>(activeSectionId);
   React.useEffect(() => {
@@ -191,7 +233,7 @@ export default function ResearchPaperPage() {
       venueFormat?: string;
       citationStyle?: string;
     }) => {
-      if (meta.title) setPaperTitle(meta.title);
+      if (meta.title !== undefined) setPaperTitle(meta.title);
       if (meta.author) setAuthors(meta.author);
       if (meta.venueFormat) setVenueFormat(meta.venueFormat);
       if (meta.citationStyle) setCitationStyle(meta.citationStyle);
@@ -236,29 +278,36 @@ export default function ResearchPaperPage() {
     }
   };
 
+  const saveOutlineInternal = async (): Promise<PaperDraftRecord | null> => {
+    if (!draft) return null;
+    const updated = await updatePaperOutline(draft.id, {
+      venue_format: venueFormat,
+      citation_style: citationStyle,
+      research_questions: researchQuestions,
+      datasets,
+      experimental_methodology: experimentalMethodology,
+      user_results: userResults,
+      keywords,
+      ai_disclosure: aiDisclosure,
+      expected_revision: draft.revision,
+      sections: draft.sections.map((s) => ({
+        id: s.id,
+        section_key: s.section_key,
+        title: s.title,
+        include_in_paper: s.include_in_paper,
+      })),
+    });
+    syncDraftState(updated);
+    return updated;
+  };
+
   const handleSaveOutline = async () => {
-    if (!draft) return;
+    if (!draft || busyAction !== null) return;
     setBusyAction("save-outline");
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const updated = await updatePaperOutline(draft.id, {
-        venue_format: venueFormat,
-        citation_style: citationStyle,
-        research_questions: researchQuestions,
-        datasets,
-        experimental_methodology: experimentalMethodology,
-        user_results: userResults,
-        keywords,
-        ai_disclosure: aiDisclosure,
-        sections: draft.sections.map((s) => ({
-          id: s.id,
-          section_key: s.section_key,
-          title: s.title,
-          include_in_paper: s.include_in_paper,
-        })),
-      });
-      syncDraftState(updated);
+      await saveOutlineInternal();
       setStatusMsg("Manuscript outline & parameters saved.");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to save outline.");
@@ -286,11 +335,13 @@ export default function ResearchPaperPage() {
       completion_tokens: 0,
       updated_at: new Date().toISOString(),
     };
+    setOutlineDirty(true);
     setDraft({ ...draft, sections: [...draft.sections, newSec] });
   };
 
   const handleToggleInclude = (secId: string) => {
     if (!draft) return;
+    setOutlineDirty(true);
     setDraft({
       ...draft,
       sections: draft.sections.map((s) =>
@@ -301,6 +352,7 @@ export default function ResearchPaperPage() {
 
   const handleRemoveSection = (secId: string) => {
     if (!draft) return;
+    setOutlineDirty(true);
     setDraft({
       ...draft,
       sections: draft.sections.filter((s) => s.id !== secId),
@@ -308,12 +360,26 @@ export default function ResearchPaperPage() {
   };
 
   const handleStartGeneration = async () => {
-    if (!draft) return;
+    if (!draft || !activeProjectId || draft.project_id !== activeProjectId || busyAction !== null) return;
     setBusyAction("generate");
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const started = await startPaperGeneration(draft.id, provider);
+      const targetDraft = outlineDirty ? await saveOutlineInternal() : draft;
+      if (!targetDraft) return;
+      const hasCompleted = targetDraft.sections.some(
+        (s) => s.include_in_paper && s.status === "completed" && s.content_markdown.trim()
+      );
+      let overwriteExisting = false;
+      if (hasCompleted) {
+        overwriteExisting = window.confirm(
+          "Some sections already have completed content. Click OK to regenerate and overwrite them (prior versions are saved), or Cancel to generate only pending/incomplete sections."
+        );
+      }
+      const started = await startPaperGeneration(targetDraft.id, provider, {
+        overwrite_existing: overwriteExisting,
+        expected_revision: targetDraft.revision,
+      });
       syncDraftState(started);
       setStatusMsg("Section-wise manuscript generation started.");
     } catch (err) {
@@ -484,10 +550,10 @@ export default function ResearchPaperPage() {
                 </Button>
                 <Button
                   size="sm"
-                  disabled={!draft || busyAction !== null}
+                  disabled={!draft || draft.project_id !== activeProjectId || busyAction !== null}
                   title={
-                    !draft
-                      ? "Create an outline first before generating sections"
+                    !draft || draft.project_id !== activeProjectId
+                      ? "Create an outline for the selected project first"
                       : undefined
                   }
                   onClick={handleStartGeneration}
@@ -537,9 +603,10 @@ export default function ResearchPaperPage() {
         <TabsContent value="details">
           <ProjectBriefPanel
             workspaceType="research_paper"
+            selectedProjectId={activeProjectId}
             venueFormat={venueFormat}
             citationStyle={citationStyle}
-            onActiveProjectChange={setActiveProjectId}
+            onActiveProjectChange={handleActiveProjectChange}
             onBriefStatusChange={handleBriefStatusChange}
             onSyncTopMeta={handleSyncTopMeta}
           />

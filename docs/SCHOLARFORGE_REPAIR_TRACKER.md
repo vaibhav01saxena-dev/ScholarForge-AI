@@ -1,5 +1,9 @@
 # ScholarForge reliability repair tracker
 
+**R4 · 14 December 2026 · 25 open · 24 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
+
+Open by severity — 12 High, 13 Medium and 0 Low (plus `SEC-05` High mitigated). The [R4 verification report](../SCHOLARFORGE_R4_REPORT.md) records root causes, changed files, tests and limits for each G06 and G07 finding (`94` backend cases and `26` Chromium cases passing on Windows; no deployment or push).
+
 **R3 · 14 December 2026 · 34 open · 15 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
 
 Open by severity — 17 High, 16 Medium and 1 Low (plus `SEC-05` High mitigated with hosted capture disabled by default pending kernel/egress isolation). The [R3 verification report](../SCHOLARFORGE_R3_REPORT.md) records root causes, changed files, tests, measurements and limits for each G04 and G05 finding (`91` backend cases and `20` Chromium cases passing on Windows; no deployment or push).
@@ -91,9 +95,9 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| JOB-03 | High | Full generation overwrites work without a restorable version | 410 | reproduced | Verify manual content survives via restore, edit during generation, concurrent refine, duplicate start and changed outline. | Open | — |
-| JOB-05 | Medium | Rename changes every sibling document | 438 | reproduced | Rename one of two siblings and compare dashboard, library, Studio and all export names after reload. | Open | — |
-| OPS-03 | High | Deleting records leaves private files and history behind | 766 | reproduced | Delete and replace PDFs, projects and drafts. Check quota, all related paths and history, failure recovery, correct owner and unrelated-user preservation. | Open | — |
+| JOB-03 | High | Full generation overwrites work without a restorable version | 410 | reproduced | Verify manual content survives via restore, edit during generation, concurrent refine, duplicate start and changed outline. | Verified | [Pre-generation snapshots, safe overwrite default, revision conflict & stale-write guard](../SCHOLARFORGE_R4_REPORT.md#job-03) · R4 |
+| JOB-05 | Medium | Rename changes every sibling document | 438 | reproduced | Rename one of two siblings and compare dashboard, library, Studio and all export names after reload. | Verified | [Independent draft titles, export parity, non-generating duplicate status](../SCHOLARFORGE_R4_REPORT.md#job-05) · R4 |
+| OPS-03 | High | Deleting records leaves private files and history behind | 766 | reproduced | Delete and replace PDFs, projects and drafts. Check quota, all related paths and history, failure recovery, correct owner and unrelated-user preservation. | Verified | [Cascading section_versions, citation PDF, screenshot & project_dir cleanup](../SCHOLARFORGE_R4_REPORT.md#ops-03) · R4 |
 
 ## G07 · Project selection and unsaved work
 
@@ -101,12 +105,12 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| UI-04 | High | New project retains the previous generation target | 268 | reproduced | Test New, switching to an empty project, slow and failed loads, rapid selection and late polls in both workflows. | Open | — |
-| UI-05 | High | Switching steps loses unsaved input | 282 | reproduced | Test step changes, refresh, failed save, section switch, browser back and logout with dirty content. | Open | — |
-| UI-06 | Medium | Generate ignores unsaved outline and research changes | 296 | code inspection | Compare prompt inputs and included IDs after edits, failed save, double click and conflicting revisions. | Open | — |
-| UI-07 | High | Open cannot identify a saved document | 310 | reproduced | Open the oldest of multiple projects and duplicates, refresh, use back and handle a deleted target. | Open | — |
-| UI-08 | Low | Small screens clip primary actions | 324 | reproduced | Assert control bounding boxes at 320, 375, 390 and 768 pixels, zoomed text and pending states. | Open | — |
-| UI-11 | Medium | Form validation and mutation protection are inconsistent | 366 | code inspection | Test blank, whitespace, length boundaries, double-click, timeout after commit and cancel of deletion. | Open | — |
+| UI-04 | High | New project retains the previous generation target | 268 | reproduced | Test New, switching to an empty project, slow and failed loads, rapid selection and late polls in both workflows. | Verified | [Synchronous draft reset, loadSeq guard, project_id match check](../SCHOLARFORGE_R4_REPORT.md#ui-04) · R4 |
+| UI-05 | High | Switching steps loses unsaved input | 282 | reproduced | Test step changes, refresh, failed save, section switch, browser back and logout with dirty content. | Verified | [User-scoped unsaved brief cache, Studio section switch & unload guards](../SCHOLARFORGE_R4_REPORT.md#ui-05) · R4 |
+| UI-06 | Medium | Generate ignores unsaved outline and research changes | 296 | code inspection | Compare prompt inputs and included IDs after edits, failed save, double click and conflicting revisions. | Verified | [Auto-save dirty outline before generate, abort on save failure, expected_revision](../SCHOLARFORGE_R4_REPORT.md#ui-06) · R4 |
+| UI-07 | High | Open cannot identify a saved document | 310 | reproduced | Open the oldest of multiple projects and duplicates, refresh, use back and handle a deleted target. | Verified | [Draft-specific Studio & Workspace URLs with URL-synced selection](../SCHOLARFORGE_R4_REPORT.md#ui-07) · R4 |
+| UI-08 | Low | Small screens clip primary actions | 324 | reproduced | Assert control bounding boxes at 320, 375, 390 and 768 pixels, zoomed text and pending states. | Verified | [Wrapping PageHeader actions & 320/375/390/768px Chromium bounds tests](../SCHOLARFORGE_R4_REPORT.md#ui-08) · R4 |
+| UI-11 | Medium | Form validation and mutation protection are inconsistent | 366 | code inspection | Test blank, whitespace, length boundaries, double-click, timeout after commit and cancel of deletion. | Verified | [Non-blank validation, pending action locks, whitespace 422 rejection](../SCHOLARFORGE_R4_REPORT.md#ui-11) · R4 |
 
 ## G08 · Job transitions and provider outcomes
 

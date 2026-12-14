@@ -38,6 +38,7 @@ export default function DocumentsPage() {
   const [reloadTick, setReloadTick] = React.useState(0);
   const [renamingId, setRenamingId] = React.useState<string | null>(null);
   const [renameText, setRenameText] = React.useState("");
+  const [busyDraftId, setBusyDraftId] = React.useState<string | null>(null);
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
 
@@ -78,13 +79,19 @@ export default function DocumentsPage() {
   }, [docs, filter, query]);
 
   const handleRename = async (doc: SavedDocumentSummary) => {
-    if (!renameText.trim()) return;
+    const clean = renameText.trim();
+    if (!clean) {
+      setErrorMsg("Document title cannot be empty.");
+      return;
+    }
+    if (busyDraftId) return;
+    setBusyDraftId(doc.draft_id);
     setErrorMsg(null);
     try {
       const updated = await renameSavedDocument(
         doc.workspace_type,
         doc.draft_id,
-        renameText.trim()
+        clean
       );
       setDocs((prev) =>
         prev.map((d) => (d.draft_id === updated.draft_id ? updated : d))
@@ -93,10 +100,14 @@ export default function DocumentsPage() {
       setStatusMsg(`Renamed to "${updated.title}".`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Rename failed.");
+    } finally {
+      setBusyDraftId(null);
     }
   };
 
   const handleDuplicate = async (doc: SavedDocumentSummary) => {
+    if (busyDraftId) return;
+    setBusyDraftId(doc.draft_id);
     setErrorMsg(null);
     try {
       const dup = await duplicateSavedDocument(doc.workspace_type, doc.draft_id);
@@ -104,6 +115,8 @@ export default function DocumentsPage() {
       setStatusMsg(`Duplicated "${doc.title}".`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Duplicate failed.");
+    } finally {
+      setBusyDraftId(null);
     }
   };
 
@@ -221,11 +234,13 @@ export default function DocumentsPage() {
       ) : (
         <div className="divide-y divide-border rounded-md border border-border bg-card">
           {filtered.map((doc) => {
-            const href =
+            const studioHref = `/studio?workspace=${doc.workspace_type}&draftId=${encodeURIComponent(doc.draft_id)}`;
+            const workspaceHref =
               doc.workspace_type === "project_report"
-                ? "/project-report"
-                : "/research-paper";
+                ? `/project-report?projectId=${encodeURIComponent(doc.project_id)}&draftId=${encodeURIComponent(doc.draft_id)}`
+                : `/research-paper?projectId=${encodeURIComponent(doc.project_id)}&draftId=${encodeURIComponent(doc.draft_id)}`;
             const isRenaming = renamingId === doc.draft_id;
+            const isBusy = busyDraftId === doc.draft_id;
             return (
               <div
                 key={doc.draft_id}
@@ -280,17 +295,23 @@ export default function DocumentsPage() {
                   </p>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Link href={href}>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Link href={studioHref}>
                     <Button variant="outline" size="sm" className="h-7 gap-1 px-2 text-xs">
                       <ExternalLink className="h-3 w-3" />
                       Open
+                    </Button>
+                  </Link>
+                  <Link href={workspaceHref}>
+                    <Button variant="ghost" size="sm" className="h-7 px-2 text-xs">
+                      Workspace
                     </Button>
                   </Link>
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
+                    disabled={isBusy}
                     onClick={() => {
                       setRenamingId(doc.draft_id);
                       setRenameText(doc.title);
@@ -304,6 +325,7 @@ export default function DocumentsPage() {
                     type="button"
                     variant="ghost"
                     size="sm"
+                    disabled={isBusy}
                     onClick={() => handleDuplicate(doc)}
                     className="h-7 px-2 text-xs"
                     title="Duplicate draft"
@@ -314,6 +336,7 @@ export default function DocumentsPage() {
                     type="button"
                     variant="ghost"
                     size="sm"
+                    disabled={isBusy}
                     onClick={() => handleDelete(doc)}
                     className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive"
                     title="Delete draft"

@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { useAuth } from "@/components/auth-provider";
 import {
   BookOpen,
   Check,
@@ -38,6 +39,7 @@ import { Textarea } from "@/components/ui/textarea";
 
 interface ProjectBriefPanelProps {
   workspaceType: WorkspaceType;
+  selectedProjectId?: string | null;
   venueFormat?: string;
   citationStyle?: string;
   reportTemplate?: string;
@@ -72,8 +74,15 @@ const EMPTY_FORM: Omit<ProjectPayload, "workspace_type"> = {
   reference_ids: [],
 };
 
+const UNSAVED_BRIEF_CACHE = new Map<string, Omit<ProjectPayload, "workspace_type">>();
+
+export function clearUnsavedBriefCache() {
+  UNSAVED_BRIEF_CACHE.clear();
+}
+
 export function ProjectBriefPanel({
   workspaceType,
+  selectedProjectId,
   venueFormat = "ieee",
   citationStyle = "ieee",
   reportTemplate = "engineering-capstone",
@@ -81,14 +90,25 @@ export function ProjectBriefPanel({
   onBriefStatusChange,
   onSyncTopMeta,
 }: ProjectBriefPanelProps) {
+  const { user } = useAuth();
+  const userKey = user?.id || "anon";
+  const storageKeyFor = React.useCallback(
+    (pid: string) => `sf-brief:${userKey}:${workspaceType}:${pid}`,
+    [userKey, workspaceType]
+  );
   const [projects, setProjects] = React.useState<ProjectRecord[]>([]);
-  const [activeId, setActiveId] = React.useState<string>("new");
-  const [form, setForm] = React.useState<Omit<ProjectPayload, "workspace_type">>({
+  const [activeId, setActiveId] = React.useState<string>(selectedProjectId || "new");
+  const [form, setFormState] = React.useState<Omit<ProjectPayload, "workspace_type">>({
     ...EMPTY_FORM,
     venue_format: venueFormat,
     citation_style: citationStyle,
     report_template: reportTemplate,
   });
+  const [dirty, setDirty] = React.useState(false);
+  const setForm: typeof setFormState = React.useCallback((updater) => {
+    setDirty(true);
+    setFormState(updater);
+  }, []);
   const [references, setReferences] = React.useState<ReferenceDocument[]>([]);
   const [supportingDocs, setSupportingDocs] = React.useState<
     ProjectRecord["supporting_docs"]
@@ -99,6 +119,10 @@ export function ProjectBriefPanel({
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const selectedProjectIdRef = React.useRef(selectedProjectId);
+  React.useEffect(() => {
+    selectedProjectIdRef.current = selectedProjectId;
+  }, [selectedProjectId]);
 
   React.useEffect(() => {
     let active = true;
@@ -108,43 +132,61 @@ export function ProjectBriefPanel({
         setProjects(projList);
         setReferences(refList);
 
-        if (projList.length > 0) {
-          const first = projList[0];
-          setActiveId(first.id);
-          onActiveProjectChange?.(first.id);
-          setForm({
-            title: first.title,
-            description: first.description,
-            objectives: first.objectives,
-            problem_statement: first.problem_statement,
-            tech_stack: first.tech_stack,
-            implemented_features: first.implemented_features,
-            student_name: first.student_name,
-            student_id: first.student_id,
-            university: first.university,
-            department: first.department,
-            supervisor_name: first.supervisor_name,
-            custom_instructions: first.custom_instructions,
-            venue_format: first.venue_format,
-            citation_style: first.citation_style,
-            report_template: first.report_template,
-            reference_ids: first.reference_ids,
-          });
-          setSupportingDocs(first.supporting_docs);
+        const cachedNewOnMount = UNSAVED_BRIEF_CACHE.get(storageKeyFor("new"));
+        if (projList.length > 0 && !(selectedProjectIdRef.current === null && cachedNewOnMount)) {
+          const initialId = selectedProjectIdRef.current;
+          const preferred =
+            (initialId && projList.find((p) => p.id === initialId)) ||
+            projList[0];
+          setActiveId(preferred.id);
+          onActiveProjectChange?.(preferred.id);
+          let restoredForm: Omit<ProjectPayload, "workspace_type"> | null = null;
+          restoredForm = UNSAVED_BRIEF_CACHE.get(storageKeyFor(preferred.id)) ?? null;
+          setDirty(Boolean(restoredForm));
+          setFormState(
+            restoredForm ?? {
+              title: preferred.title,
+              description: preferred.description,
+              objectives: preferred.objectives,
+              problem_statement: preferred.problem_statement,
+              tech_stack: preferred.tech_stack,
+              implemented_features: preferred.implemented_features,
+              student_name: preferred.student_name,
+              student_id: preferred.student_id,
+              university: preferred.university,
+              department: preferred.department,
+              supervisor_name: preferred.supervisor_name,
+              custom_instructions: preferred.custom_instructions,
+              venue_format: preferred.venue_format,
+              citation_style: preferred.citation_style,
+              report_template: preferred.report_template,
+              reference_ids: preferred.reference_ids,
+            }
+          );
+          setSupportingDocs(preferred.supporting_docs);
           onBriefStatusChange?.({
-            hasTitle: Boolean(first.title.trim()),
-            hasRefs: first.reference_ids.length > 0,
+            hasTitle: Boolean((restoredForm?.title ?? preferred.title).trim()),
+            hasRefs: (restoredForm?.reference_ids ?? preferred.reference_ids).length > 0,
           });
           onSyncTopMeta?.({
-            title: first.title,
-            author: first.student_name,
-            institution: [first.department, first.university]
+            title: restoredForm?.title ?? preferred.title,
+            author: restoredForm?.student_name ?? preferred.student_name,
+            institution: [
+              restoredForm?.department ?? preferred.department,
+              restoredForm?.university ?? preferred.university,
+            ]
               .filter(Boolean)
               .join(", "),
-            venueFormat: first.venue_format,
-            citationStyle: first.citation_style,
-            reportTemplate: first.report_template,
+            venueFormat: preferred.venue_format,
+            citationStyle: preferred.citation_style,
+            reportTemplate: preferred.report_template,
           });
+        } else {
+          const cachedNew = UNSAVED_BRIEF_CACHE.get(storageKeyFor("new"));
+          if (cachedNew) {
+            setFormState(cachedNew);
+            setDirty(true);
+          }
         }
       })
       .catch((err) => {
@@ -162,7 +204,12 @@ export function ProjectBriefPanel({
     return () => {
       active = false;
     };
-  }, [workspaceType, onSyncTopMeta, onActiveProjectChange, onBriefStatusChange]);
+  }, [workspaceType, storageKeyFor, onSyncTopMeta, onActiveProjectChange, onBriefStatusChange]);
+
+  React.useEffect(() => {
+    if (!dirty) return;
+    UNSAVED_BRIEF_CACHE.set(storageKeyFor(activeId), form);
+  }, [dirty, form, activeId, storageKeyFor]);
 
   const handleSelectProject = (id: string) => {
     setStatusMsg(null);
@@ -170,37 +217,47 @@ export function ProjectBriefPanel({
     if (id === "new") {
       setActiveId("new");
       onActiveProjectChange?.(null);
-      setForm({
-        ...EMPTY_FORM,
-        venue_format: venueFormat,
-        citation_style: citationStyle,
-        report_template: reportTemplate,
-      });
+      const restoredNew = UNSAVED_BRIEF_CACHE.get(storageKeyFor("new")) ?? null;
+      setDirty(Boolean(restoredNew));
+      setFormState(
+        restoredNew ?? {
+          ...EMPTY_FORM,
+          venue_format: venueFormat,
+          citation_style: citationStyle,
+          report_template: reportTemplate,
+        }
+      );
       setSupportingDocs([]);
+      onBriefStatusChange?.({ hasTitle: Boolean(restoredNew?.title.trim()), hasRefs: Boolean(restoredNew?.reference_ids.length) });
+      onSyncTopMeta?.({ title: restoredNew?.title ?? "", author: restoredNew?.student_name ?? "", institution: "" });
       return;
     }
     const found = projects.find((p) => p.id === id);
     if (!found) return;
     setActiveId(found.id);
     onActiveProjectChange?.(found.id);
-    setForm({
-      title: found.title,
-      description: found.description,
-      objectives: found.objectives,
-      problem_statement: found.problem_statement,
-      tech_stack: found.tech_stack,
-      implemented_features: found.implemented_features,
-      student_name: found.student_name,
-      student_id: found.student_id,
-      university: found.university,
-      department: found.department,
-      supervisor_name: found.supervisor_name,
-      custom_instructions: found.custom_instructions,
-      venue_format: found.venue_format,
-      citation_style: found.citation_style,
-      report_template: found.report_template,
-      reference_ids: found.reference_ids,
-    });
+    const restoredExisting = UNSAVED_BRIEF_CACHE.get(storageKeyFor(found.id)) ?? null;
+    setDirty(Boolean(restoredExisting));
+    setFormState(
+      restoredExisting ?? {
+        title: found.title,
+        description: found.description,
+        objectives: found.objectives,
+        problem_statement: found.problem_statement,
+        tech_stack: found.tech_stack,
+        implemented_features: found.implemented_features,
+        student_name: found.student_name,
+        student_id: found.student_id,
+        university: found.university,
+        department: found.department,
+        supervisor_name: found.supervisor_name,
+        custom_instructions: found.custom_instructions,
+        venue_format: found.venue_format,
+        citation_style: found.citation_style,
+        report_template: found.report_template,
+        reference_ids: found.reference_ids,
+      }
+    );
     setSupportingDocs(found.supporting_docs);
     onBriefStatusChange?.({
       hasTitle: Boolean(found.title.trim()),
@@ -217,12 +274,18 @@ export function ProjectBriefPanel({
   };
 
   const handleSave = async () => {
+    if (saving) return;
+    if (!form.title.trim()) {
+      setErrorMsg("Project title is required.");
+      return;
+    }
     setSaving(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
       const payload: ProjectPayload = {
         ...form,
+        title: form.title.trim(),
         workspace_type: workspaceType,
         venue_format: venueFormat,
         citation_style: citationStyle,
@@ -234,10 +297,13 @@ export function ProjectBriefPanel({
         setProjects((prev) => [saved, ...prev]);
         setActiveId(saved.id);
         onActiveProjectChange?.(saved.id);
+        UNSAVED_BRIEF_CACHE.delete(storageKeyFor("new"));
       } else {
         saved = await updateProject(activeId, payload);
         setProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
+        UNSAVED_BRIEF_CACHE.delete(storageKeyFor(saved.id));
       }
+      setDirty(false);
       setSupportingDocs(saved.supporting_docs);
       onBriefStatusChange?.({
         hasTitle: Boolean(saved.title.trim()),
@@ -260,11 +326,14 @@ export function ProjectBriefPanel({
   };
 
   const handleDeleteProject = async () => {
-    if (activeId === "new") return;
+    if (activeId === "new" || saving) return;
     setSaving(true);
     setErrorMsg(null);
     try {
-      await deleteProject(activeId);
+      const deletedId = activeId;
+      await deleteProject(deletedId);
+      UNSAVED_BRIEF_CACHE.delete(storageKeyFor(deletedId));
+      setDirty(false);
       const remaining = projects.filter((p) => p.id !== activeId);
       setProjects(remaining);
       if (remaining.length > 0) {

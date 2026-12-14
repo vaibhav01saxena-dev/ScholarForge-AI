@@ -185,17 +185,31 @@ def delete_citation(
     citation_id: str,
     user: AuthUser = Depends(get_current_user),
 ) -> None:
+    pdf_to_remove: Path | None = None
     with get_db() as conn:
         row = conn.execute(
-            "SELECT id FROM paper_citations WHERE id = ? AND user_id = ?",
+            "SELECT id, pdf_path FROM paper_citations WHERE id = ? AND user_id = ?",
             (citation_id, user.id),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Citation not found.")
+        raw_pdf = (row["pdf_path"] or "").strip()
         conn.execute(
             "DELETE FROM paper_citations WHERE id = ? AND user_id = ?",
             (citation_id, user.id),
         )
+        if raw_pdf:
+            still_ref = conn.execute(
+                "SELECT 1 FROM paper_citations WHERE pdf_path = ? LIMIT 1",
+                (raw_pdf,),
+            ).fetchone()
+            if not still_ref:
+                pdf_to_remove = Path(raw_pdf)
+    if pdf_to_remove is not None:
+        try:
+            pdf_to_remove.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 @router.post("/{citation_id}/upload-pdf", response_model=CitationResponse)
@@ -247,8 +261,8 @@ async def upload_citation_pdf(
     excerpt = clean_untrusted_text(" ".join(snippets), max_len=4000)
     with get_db() as conn:
         conn.execute(
-            "UPDATE paper_citations SET has_full_text = 1, full_text_excerpt = ? WHERE id = ? AND user_id = ?",
-            (excerpt, citation_id, user.id),
+            "UPDATE paper_citations SET has_full_text = 1, full_text_excerpt = ?, pdf_path = ? WHERE id = ? AND user_id = ?",
+            (excerpt, str(dest_path), citation_id, user.id),
         )
         updated = conn.execute(
             "SELECT * FROM paper_citations WHERE id = ? AND user_id = ?",

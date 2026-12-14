@@ -72,14 +72,26 @@ def _fetch_draft_response(draft_id: str, user_id: str) -> ReportDraftResponse:
             error_message=c["error_message"],
             prompt_tokens=c["prompt_tokens"],
             completion_tokens=c["completion_tokens"],
+            revision=int(c["revision"]) if "revision" in c.keys() else 1,
             updated_at=c["updated_at"],
         )
         for c in ch_rows
     ]
 
+    proj_row = None
+    with get_db() as conn:
+        proj_row = conn.execute(
+            "SELECT title FROM projects WHERE id = ?", (draft["project_id"],)
+        ).fetchone()
+    eff_title = (draft["title"] if "title" in draft.keys() and draft["title"] else None) or (
+        proj_row["title"] if proj_row else ""
+    )
+
     return ReportDraftResponse(
         id=draft["id"],
         project_id=draft["project_id"],
+        title=eff_title,
+        revision=int(draft["revision"]) if "revision" in draft.keys() else 1,
         status=draft["status"],
         tone=draft["tone"],
         target_pages=draft["target_pages"],
@@ -137,6 +149,8 @@ async def _run_chapter_loop(
             included_num += 1
 
             if only_failed and ch.status != "failed":
+                continue
+            if not only_failed and ch.status == "completed" and ch.content_markdown.strip():
                 continue
 
             # Check cancellation flag before each chapter
@@ -197,14 +211,14 @@ async def _run_chapter_loop(
                 )
 
             with get_db() as conn:
-                conn.execute(
+                upd = conn.execute(
                     """
                     UPDATE report_chapters
                     SET status = ?, content_markdown = ?, mermaid_diagram = ?,
                         placed_screenshots_json = ?, missing_flags_json = ?,
                         error_message = ?, prompt_tokens = ?, completion_tokens = ?,
-                        updated_at = ?
-                    WHERE id = ?
+                        revision = revision + 1, updated_at = ?
+                    WHERE id = ? AND revision = ?
                     """,
                     (
                         result["status"],
@@ -217,7 +231,17 @@ async def _run_chapter_loop(
                         result["completion_tokens"],
                         _now_iso(),
                         ch.id,
+                        ch.revision,
                     ),
+                )
+            if upd.rowcount == 0 and result["content_markdown"].strip():
+                save_section_version(
+                    "project_report",
+                    draft_id,
+                    ch.id,
+                    result["content_markdown"],
+                    "Background generation (preserved newer manual edit)",
+                    user_id=user_id,
                 )
             _recompute_draft_totals(draft_id)
 
@@ -336,14 +360,19 @@ def update_report_outline(
 ) -> ReportDraftResponse:
     with get_db() as conn:
         existing = conn.execute(
-            "SELECT id FROM report_drafts WHERE id = ? AND user_id = ?",
+            "SELECT id, revision FROM report_drafts WHERE id = ? AND user_id = ?",
             (draft_id, user.id),
         ).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Report draft not found.")
+        if payload.expected_revision is not None and int(existing["revision"]) != payload.expected_revision:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This draft changed in another tab or job. Reload before saving the outline.",
+            )
 
         now = _now_iso()
-        updates: dict[str, object] = {"updated_at": now}
+        updates: dict[str, object] = {"updated_at": now, "revision": int(existing["revision"]) + 1}
         if payload.tone is not None:
             updates["tone"] = payload.tone
         if payload.target_pages is not None:
@@ -414,7 +443,12 @@ async def start_report_generation(
     payload: ReportGenerateRequest | None = None,
     user: AuthUser = Depends(get_current_user),
 ) -> ReportDraftResponse:
-    _fetch_draft_response(draft_id, user.id)
+    current = _fetch_draft_response(draft_id, user.id)
+    if payload and payload.expected_revision is not None and current.revision != payload.expected_revision:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Draft revision changed before generation started. Reload and review before continuing.",
+        )
     if draft_id in _ACTIVE_TASKS and not _ACTIVE_TASKS[draft_id].done():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -422,15 +456,33 @@ async def start_report_generation(
         )
     check_and_consume_generation_quota(user.id)
 
+    overwrite = bool(payload.overwrite_existing) if payload else False
+    for ch in current.chapters:
+        if ch.include_in_report and ch.content_markdown.strip() and (overwrite or ch.status != "completed"):
+            save_section_version(
+                "project_report",
+                draft_id,
+                ch.id,
+                ch.content_markdown,
+                "Before full generation",
+                user_id=user.id,
+            )
+
     with get_db() as conn:
         conn.execute(
-            "UPDATE report_drafts SET status = 'generating', cancel_requested = 0, updated_at = ? WHERE id = ? AND user_id = ?",
+            "UPDATE report_drafts SET status = 'generating', cancel_requested = 0, revision = revision + 1, updated_at = ? WHERE id = ? AND user_id = ?",
             (_now_iso(), draft_id, user.id),
         )
-        conn.execute(
-            "UPDATE report_chapters SET status = 'pending', error_message = '' WHERE draft_id = ? AND include_in_report = 1",
-            (draft_id,),
-        )
+        if overwrite:
+            conn.execute(
+                "UPDATE report_chapters SET status = 'pending', error_message = '' WHERE draft_id = ? AND include_in_report = 1",
+                (draft_id,),
+            )
+        else:
+            conn.execute(
+                "UPDATE report_chapters SET status = 'pending', error_message = '' WHERE draft_id = ? AND include_in_report = 1 AND (status != 'completed' OR TRIM(content_markdown) = '')",
+                (draft_id,),
+            )
 
     provider = payload.provider if payload else None
     task = asyncio.create_task(
@@ -567,15 +619,25 @@ def update_chapter_content(
     _fetch_draft_response(draft_id, user.id)
     with get_db() as conn:
         row = conn.execute(
-            "SELECT content_markdown FROM report_chapters WHERE id = ? AND draft_id = ?",
+            "SELECT content_markdown, revision FROM report_chapters WHERE id = ? AND draft_id = ?",
             (chapter_id, draft_id),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Chapter not found.")
+        if payload.expected_revision is not None and int(row["revision"]) != payload.expected_revision:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This chapter was updated in another session or background job. Reload to avoid overwriting.",
+            )
         old_md = row["content_markdown"]
+        now = _now_iso()
         conn.execute(
-            "UPDATE report_chapters SET content_markdown = ?, updated_at = ? WHERE id = ?",
-            (payload.content_markdown, _now_iso(), chapter_id),
+            "UPDATE report_chapters SET content_markdown = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+            (payload.content_markdown, now, chapter_id),
+        )
+        conn.execute(
+            "UPDATE report_drafts SET revision = revision + 1, updated_at = ? WHERE id = ?",
+            (now, draft_id),
         )
     if old_md.strip() and old_md != payload.content_markdown:
         save_section_version(

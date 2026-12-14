@@ -1,5 +1,5 @@
 from typing import Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 WorkspaceType = Literal["project_report", "research_paper"]
 WorkspaceScope = Literal["shared", "project_report", "research_paper"]
@@ -243,15 +243,19 @@ class ReportOutlineUpdateRequest(BaseModel):
     target_pages: int | None = Field(default=None, ge=5, le=120)
     content_length: Literal["concise", "standard", "comprehensive"] | None = None
     writing_sample: str | None = Field(default=None, max_length=2000)
+    expected_revision: int | None = None
     chapters: list[OutlineChapterItem]
 
 
 class ReportGenerateRequest(BaseModel):
     provider: Literal["gemini", "openai", "auto"] | None = None
+    overwrite_existing: bool = False
+    expected_revision: int | None = None
 
 
 class ReportChapterUpdateRequest(BaseModel):
     content_markdown: str = Field(max_length=50000)
+    expected_revision: int | None = None
 
 
 class PlacedScreenshot(BaseModel):
@@ -276,12 +280,15 @@ class ReportChapterResponse(BaseModel):
     error_message: str
     prompt_tokens: int
     completion_tokens: int
+    revision: int = 1
     updated_at: str
 
 
 class ReportDraftResponse(BaseModel):
     id: str
     project_id: str
+    title: str = ""
+    revision: int = 1
     status: str
     tone: str
     target_pages: int
@@ -373,11 +380,13 @@ class PaperOutlineUpdateRequest(BaseModel):
     user_results: str | None = Field(default=None, max_length=5000)
     keywords: str | None = Field(default=None, max_length=500)
     ai_disclosure: bool | None = None
+    expected_revision: int | None = None
     sections: list[PaperOutlineSectionItem]
 
 
 class PaperSectionUpdateRequest(BaseModel):
     content_markdown: str = Field(max_length=50000)
+    expected_revision: int | None = None
 
 
 class PaperSectionResponse(BaseModel):
@@ -395,12 +404,15 @@ class PaperSectionResponse(BaseModel):
     error_message: str
     prompt_tokens: int
     completion_tokens: int
+    revision: int = 1
     updated_at: str
 
 
 class PaperDraftResponse(BaseModel):
     id: str
     project_id: str
+    title: str = ""
+    revision: int = 1
     status: str
     venue_format: str
     citation_style: str
@@ -469,6 +481,14 @@ class SavedDocumentSummary(BaseModel):
 
 class RenameDocumentRequest(BaseModel):
     title: str = Field(min_length=1, max_length=300)
+
+    @field_validator("title")
+    @classmethod
+    def _non_blank_title(cls, v: str) -> str:
+        clean = v.strip()
+        if not clean:
+            raise ValueError("Title cannot be empty or whitespace only.")
+        return clean
 
 
 class ExportPreflightResponse(BaseModel):

@@ -55,7 +55,14 @@ import {
 import { cn } from "@/lib/utils";
 
 export default function ProjectReportPage() {
-  const [activeProjectId, setActiveProjectId] = React.useState<string | null>(null);
+  const [activeProjectId, setActiveProjectId] = React.useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return new URLSearchParams(window.location.search).get("projectId");
+  });
+  const [requestedDraftId, setRequestedDraftId] = React.useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    return new URLSearchParams(window.location.search).get("draftId");
+  });
   const [activeStep, setActiveStep] = React.useState<string>("details");
   const [hasTitle, setHasTitle] = React.useState(false);
   const [hasRefs, setHasRefs] = React.useState(false);
@@ -73,12 +80,14 @@ export default function ProjectReportPage() {
   const [writingSample, setWritingSample] = React.useState("");
 
   const [draft, setDraft] = React.useState<ReportDraftRecord | null>(null);
+  const [outlineDirty, setOutlineDirty] = React.useState(false);
   const [activeChapterId, setActiveChapterId] = React.useState<string | null>(null);
   const [chapterMarkdown, setChapterMarkdown] = React.useState("");
   const [busyAction, setBusyAction] = React.useState<string | null>(null);
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
   const editorRef = React.useRef<HTMLTextAreaElement>(null);
+  const loadSeqRef = React.useRef(0);
 
   React.useEffect(() => {
     getAIStatus()
@@ -88,6 +97,7 @@ export default function ProjectReportPage() {
 
   const syncDraftState = React.useCallback((nextDraft: ReportDraftRecord | null) => {
     setDraft(nextDraft);
+    setOutlineDirty(false);
     if (!nextDraft) {
       setActiveChapterId(null);
       setChapterMarkdown("");
@@ -105,18 +115,49 @@ export default function ProjectReportPage() {
     });
   }, []);
 
+  const handleActiveProjectChange = React.useCallback(
+    (projectId: string | null) => {
+      loadSeqRef.current += 1;
+      setActiveProjectId(projectId);
+      setRequestedDraftId(null);
+      syncDraftState(null);
+      setErrorMsg(null);
+      setStatusMsg(null);
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        if (projectId) url.searchParams.set("projectId", projectId);
+        else url.searchParams.delete("projectId");
+        url.searchParams.delete("draftId");
+        window.history.replaceState({}, "", url.pathname + url.search);
+      }
+    },
+    [syncDraftState]
+  );
+
   React.useEffect(() => {
     if (!activeProjectId) return;
+    const seq = ++loadSeqRef.current;
     let active = true;
-    getLatestReportDraft(activeProjectId)
+    const loader = requestedDraftId
+      ? getReportDraft(requestedDraftId).catch(() => getLatestReportDraft(activeProjectId))
+      : getLatestReportDraft(activeProjectId);
+    loader
       .then((d) => {
-        if (active) syncDraftState(d);
+        if (!active || seq !== loadSeqRef.current) return;
+        if (d && d.project_id !== activeProjectId) {
+          syncDraftState(null);
+          return;
+        }
+        syncDraftState(d);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (!active || seq !== loadSeqRef.current) return;
+        setErrorMsg(err instanceof Error ? err.message : "Unable to load project draft.");
+      });
     return () => {
       active = false;
     };
-  }, [activeProjectId, syncDraftState]);
+  }, [activeProjectId, requestedDraftId, syncDraftState]);
 
   const activeChapterIdRef = React.useRef<string | null>(activeChapterId);
   React.useEffect(() => {
@@ -180,7 +221,7 @@ export default function ProjectReportPage() {
       institution: string;
       reportTemplate?: string;
     }) => {
-      if (meta.title) setTitle(meta.title);
+      if (meta.title !== undefined) setTitle(meta.title);
       if (meta.author) setAuthor(meta.author);
       if (meta.institution) setInstitution(meta.institution);
       if (meta.reportTemplate) setTemplate(meta.reportTemplate);
@@ -221,25 +262,32 @@ export default function ProjectReportPage() {
     }
   };
 
+  const saveOutlineInternal = async (): Promise<ReportDraftRecord | null> => {
+    if (!draft) return null;
+    const updated = await updateReportOutline(draft.id, {
+      tone,
+      target_pages: targetPages,
+      content_length: contentLength,
+      writing_sample: writingSample,
+      expected_revision: draft.revision,
+      chapters: draft.chapters.map((c) => ({
+        id: c.id,
+        section_key: c.section_key,
+        title: c.title,
+        include_in_report: c.include_in_report,
+      })),
+    });
+    syncDraftState(updated);
+    return updated;
+  };
+
   const handleSaveOutline = async () => {
-    if (!draft) return;
+    if (!draft || busyAction !== null) return;
     setBusyAction("save-outline");
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const updated = await updateReportOutline(draft.id, {
-        tone,
-        target_pages: targetPages,
-        content_length: contentLength,
-        writing_sample: writingSample,
-        chapters: draft.chapters.map((c) => ({
-          id: c.id,
-          section_key: c.section_key,
-          title: c.title,
-          include_in_report: c.include_in_report,
-        })),
-      });
-      syncDraftState(updated);
+      await saveOutlineInternal();
       setStatusMsg("Outline & settings saved.");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to save outline.");
@@ -267,11 +315,13 @@ export default function ProjectReportPage() {
       completion_tokens: 0,
       updated_at: new Date().toISOString(),
     };
+    setOutlineDirty(true);
     setDraft({ ...draft, chapters: [...draft.chapters, newCh] });
   };
 
   const handleToggleChapterInclude = (chId: string) => {
     if (!draft) return;
+    setOutlineDirty(true);
     setDraft({
       ...draft,
       chapters: draft.chapters.map((c) =>
@@ -282,6 +332,7 @@ export default function ProjectReportPage() {
 
   const handleRemoveChapter = (chId: string) => {
     if (!draft) return;
+    setOutlineDirty(true);
     setDraft({
       ...draft,
       chapters: draft.chapters.filter((c) => c.id !== chId),
@@ -289,12 +340,26 @@ export default function ProjectReportPage() {
   };
 
   const handleStartGeneration = async () => {
-    if (!draft) return;
+    if (!draft || !activeProjectId || draft.project_id !== activeProjectId || busyAction !== null) return;
     setBusyAction("generate");
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const started = await startReportGeneration(draft.id, provider);
+      const targetDraft = outlineDirty ? await saveOutlineInternal() : draft;
+      if (!targetDraft) return;
+      const hasCompleted = targetDraft.chapters.some(
+        (c) => c.include_in_report && c.status === "completed" && c.content_markdown.trim()
+      );
+      let overwriteExisting = false;
+      if (hasCompleted) {
+        overwriteExisting = window.confirm(
+          "Some chapters already have completed content. Click OK to regenerate and overwrite them (prior versions are saved), or Cancel to generate only pending/incomplete chapters."
+        );
+      }
+      const started = await startReportGeneration(targetDraft.id, provider, {
+        overwrite_existing: overwriteExisting,
+        expected_revision: targetDraft.revision,
+      });
       syncDraftState(started);
       setStatusMsg("Chapter-wise report generation started.");
     } catch (err) {
@@ -452,10 +517,10 @@ export default function ProjectReportPage() {
                 </Button>
                 <Button
                   size="sm"
-                  disabled={!draft || busyAction !== null}
+                  disabled={!draft || draft.project_id !== activeProjectId || busyAction !== null}
                   title={
-                    !draft
-                      ? "Create an outline first before generating chapters"
+                    !draft || draft.project_id !== activeProjectId
+                      ? "Create an outline for the selected project first"
                       : undefined
                   }
                   onClick={handleStartGeneration}
@@ -504,8 +569,9 @@ export default function ProjectReportPage() {
         <TabsContent value="details">
           <ProjectBriefPanel
             workspaceType="project_report"
+            selectedProjectId={activeProjectId}
             reportTemplate={template}
-            onActiveProjectChange={setActiveProjectId}
+            onActiveProjectChange={handleActiveProjectChange}
             onBriefStatusChange={handleBriefStatusChange}
             onSyncTopMeta={handleSyncTopMeta}
           />

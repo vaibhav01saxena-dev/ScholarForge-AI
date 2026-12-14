@@ -11,6 +11,7 @@ import {
 } from "@/lib/api";
 import { connect, disconnect, serviceState, serviceText, subscribeService, waitForService } from "@/lib/connection";
 import { LoginPanel } from "./login-panel";
+import { clearUnsavedBriefCache } from "./shared/project-brief-panel";
 
 type Mode = AuthConfigResponse["mode"];
 type Identity = Awaited<ReturnType<typeof verifySession>>;
@@ -216,6 +217,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const token = mode === "demo" ? readDemo()?.access_token : undefined;
     begin();
     saveDemo(null);
+    clearUnsavedBriefCache();
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const k = sessionStorage.key(i);
+        if (k && (k.startsWith("sf-brief:") || k.startsWith("sf-draft:"))) {
+          sessionStorage.removeItem(k);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
     setState({ mode, status: "locked" });
     try {
       if (token) await logoutDemo(token);

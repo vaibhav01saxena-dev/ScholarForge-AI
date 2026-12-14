@@ -173,29 +173,49 @@ function StudioInner() {
 
   const activeSec =
     sections.find((s) => s.id === activeSecId) ?? sections[0] ?? null;
+  const dirty = Boolean(activeSec && editorText !== activeSec.content);
+
+  React.useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [dirty]);
 
   const handleSelectSection = (sec: (typeof sections)[number]) => {
+    if (dirty && sec.id !== activeSec?.id) {
+      if (!window.confirm("You have unsaved edits in this section. Discard them and switch?")) {
+        return;
+      }
+    }
     setActiveSecId(sec.id);
     setEditorText(sec.content);
     setPreviewScope("section");
   };
 
   const handleSave = async () => {
-    if (!draftId || !activeSec) return;
+    if (!draftId || !activeSec || saving) return;
     setSaving(true);
     try {
       if (workspaceType === "project_report") {
+        const ch = reportDraft?.chapters.find((c) => c.id === activeSec.id);
         const updated = await updateReportChapter(
           draftId,
           activeSec.id,
-          editorText
+          editorText,
+          ch?.revision
         );
         setReportDraft(updated);
       } else {
+        const sec = paperDraft?.sections.find((s) => s.id === activeSec.id);
         const updated = await updatePaperSection(
           draftId,
           activeSec.id,
-          editorText
+          editorText,
+          sec?.revision
         );
         setPaperDraft(updated);
       }
@@ -332,6 +352,9 @@ function StudioInner() {
             className="input !h-8 !w-auto min-w-[220px] !text-xs"
             value={draftId}
             onChange={(e) => {
+              if (dirty && !window.confirm("Discard unsaved edits in this section and switch documents?")) {
+                return;
+              }
               const found = docs.find((d) => d.draft_id === e.target.value);
               if (found) {
                 setWorkspaceType(found.workspace_type);

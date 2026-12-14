@@ -23,13 +23,13 @@ export function PageHeader({
         className
       )}
     >
-      <div className="space-y-1.5">
+      <div className="min-w-0 space-y-1.5">
         {eyebrow ? (
           <p className="text-xs font-medium tracking-wide text-muted-foreground">
             {eyebrow}
           </p>
         ) : null}
-        <h1 className="font-serif text-2xl font-medium tracking-tight text-foreground sm:text-[1.75rem]">
+        <h1 className="break-words font-serif text-2xl font-medium tracking-tight text-foreground sm:text-[1.75rem]">
           {title}
         </h1>
         {description ? (
@@ -38,7 +38,7 @@ export function PageHeader({
           </p>
         ) : null}
       </div>
-      {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
+      {actions ? <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div> : null}
     </div>
   );
 }

@@ -1172,7 +1172,7 @@ async def build_export_bundle(
         draft_status=draft_status,
         is_draft=is_draft,
         include_branding=include_branding,
-        title=project["title"] or "Untitled Document",
+        title=((draft["title"] if "title" in draft.keys() and draft["title"] else None) or project["title"] or "Untitled Document"),
         authors=project["student_name"] or "Author",
         institution=inst,
         venue_format=venue_format,

@@ -457,12 +457,15 @@ export interface ReportChapterRecord {
   error_message: string;
   prompt_tokens: number;
   completion_tokens: number;
+  revision?: number;
   updated_at: string;
 }
 
 export interface ReportDraftRecord {
   id: string;
   project_id: string;
+  title?: string;
+  revision?: number;
   status: string;
   tone: "formal_academic" | "technical_concise" | "engineering_detailed";
   target_pages: number;
@@ -511,6 +514,7 @@ export function updateReportOutline(
     target_pages?: number;
     content_length?: string;
     writing_sample?: string;
+    expected_revision?: number;
     chapters: Array<{
       id?: string;
       section_key: string;
@@ -527,11 +531,16 @@ export function updateReportOutline(
 
 export function startReportGeneration(
   draftId: string,
-  provider?: "gemini" | "openai" | "auto"
+  provider?: "gemini" | "openai" | "auto",
+  options?: { overwrite_existing?: boolean; expected_revision?: number }
 ): Promise<ReportDraftRecord> {
   return apiRequest<ReportDraftRecord>(`/api/v1/reports/${draftId}/generate`, {
     method: "POST",
-    body: JSON.stringify({ provider: provider ?? null }),
+    body: JSON.stringify({
+      provider: provider ?? null,
+      overwrite_existing: options?.overwrite_existing ?? false,
+      expected_revision: options?.expected_revision ?? null,
+    }),
   });
 }
 
@@ -568,13 +577,17 @@ export function regenerateReportChapter(
 export function updateReportChapter(
   draftId: string,
   chapterId: string,
-  contentMarkdown: string
+  contentMarkdown: string,
+  expectedRevision?: number
 ): Promise<ReportDraftRecord> {
   return apiRequest<ReportDraftRecord>(
     `/api/v1/reports/${draftId}/chapters/${chapterId}`,
     {
       method: "PATCH",
-      body: JSON.stringify({ content_markdown: contentMarkdown }),
+      body: JSON.stringify({
+        content_markdown: contentMarkdown,
+        expected_revision: expectedRevision ?? null,
+      }),
     }
   );
 }
@@ -621,12 +634,15 @@ export interface PaperSectionRecord {
   error_message: string;
   prompt_tokens: number;
   completion_tokens: number;
+  revision?: number;
   updated_at: string;
 }
 
 export interface PaperDraftRecord {
   id: string;
   project_id: string;
+  title?: string;
+  revision?: number;
   status: string;
   venue_format: "ieee" | "acm" | "apa" | "lncs";
   citation_style: "ieee" | "acm" | "apa" | "lncs" | "bibtex";
@@ -739,6 +755,7 @@ export function updatePaperOutline(
     user_results?: string;
     keywords?: string;
     ai_disclosure?: boolean;
+    expected_revision?: number;
     sections: Array<{
       id?: string;
       section_key: string;
@@ -755,11 +772,16 @@ export function updatePaperOutline(
 
 export function startPaperGeneration(
   draftId: string,
-  provider?: "gemini" | "openai" | "auto"
+  provider?: "gemini" | "openai" | "auto",
+  options?: { overwrite_existing?: boolean; expected_revision?: number }
 ): Promise<PaperDraftRecord> {
   return apiRequest<PaperDraftRecord>(`/api/v1/papers/${draftId}/generate`, {
     method: "POST",
-    body: JSON.stringify({ provider: provider ?? null }),
+    body: JSON.stringify({
+      provider: provider ?? null,
+      overwrite_existing: options?.overwrite_existing ?? false,
+      expected_revision: options?.expected_revision ?? null,
+    }),
   });
 }
 
@@ -796,13 +818,17 @@ export function regeneratePaperSection(
 export function updatePaperSection(
   draftId: string,
   sectionId: string,
-  contentMarkdown: string
+  contentMarkdown: string,
+  expectedRevision?: number
 ): Promise<PaperDraftRecord> {
   return apiRequest<PaperDraftRecord>(
     `/api/v1/papers/${draftId}/sections/${sectionId}`,
     {
       method: "PATCH",
-      body: JSON.stringify({ content_markdown: contentMarkdown }),
+      body: JSON.stringify({
+        content_markdown: contentMarkdown,
+        expected_revision: expectedRevision ?? null,
+      }),
     }
   );
 }

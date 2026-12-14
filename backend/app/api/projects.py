@@ -216,6 +216,7 @@ def delete_project(
     project_id: str,
     user: AuthUser = Depends(get_current_user),
 ) -> None:
+    files_to_unlink: list[Path] = []
     with get_db() as conn:
         row = conn.execute(
             "SELECT workspace_type FROM projects WHERE id = ? AND user_id = ?",
@@ -224,10 +225,64 @@ def delete_project(
         if not row:
             raise HTTPException(status_code=404, detail="Project not found.")
         workspace_type = row["workspace_type"]
+
+        rep_ids = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM report_drafts WHERE project_id = ? AND user_id = ?",
+                (project_id, user.id),
+            ).fetchall()
+        ]
+        pap_ids = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM paper_drafts WHERE project_id = ? AND user_id = ?",
+                (project_id, user.id),
+            ).fetchall()
+        ]
+        cit_pdfs = [
+            r["pdf_path"]
+            for r in conn.execute(
+                "SELECT pdf_path FROM paper_citations WHERE project_id = ? AND user_id = ? AND pdf_path != ''",
+                (project_id, user.id),
+            ).fetchall()
+        ]
+        shot_paths = [
+            r["file_path"]
+            for r in conn.execute(
+                "SELECT file_path FROM screenshots WHERE project_id = ? AND user_id = ? AND file_path != ''",
+                (project_id, user.id),
+            ).fetchall()
+        ]
+
+        for did in rep_ids:
+            conn.execute(
+                "DELETE FROM section_versions WHERE workspace_type = 'project_report' AND draft_id = ? AND user_id = ?",
+                (did, user.id),
+            )
+        for did in pap_ids:
+            conn.execute(
+                "DELETE FROM section_versions WHERE workspace_type = 'research_paper' AND draft_id = ? AND user_id = ?",
+                (did, user.id),
+            )
+
         conn.execute(
             "DELETE FROM projects WHERE id = ? AND user_id = ?",
             (project_id, user.id),
         )
+
+        for p in cit_pdfs:
+            if not conn.execute("SELECT 1 FROM paper_citations WHERE pdf_path = ? LIMIT 1", (p,)).fetchone():
+                files_to_unlink.append(Path(p))
+        for p in shot_paths:
+            if not conn.execute("SELECT 1 FROM screenshots WHERE file_path = ? LIMIT 1", (p,)).fetchone():
+                files_to_unlink.append(Path(p))
+
+    for fp in files_to_unlink:
+        try:
+            fp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     project_dir = settings.uploads_dir / "projects" / workspace_type / project_id
     if project_dir.exists():
