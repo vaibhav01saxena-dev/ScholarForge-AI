@@ -8,16 +8,14 @@ Manual writing is optional: users supply inputs and evidence, generate an editab
 
 ## Live Demo (Free-Tier Portfolio Deployment)
 
-> **Safety notice** — Keep the existing public build closed to reviewers pending containment and verification. Do not submit confidential work or credentials. The local reliability branch has a different session contract. It has not been deployed.
-
-- **Frontend (Vercel Hobby)**: https://scholarforge-ai-puce.vercel.app
+- **Frontend (Render Static Site)**: https://scholarforge-web.onrender.com
 - **Backend API (Render Free)**: https://scholarforge-api-obge.onrender.com
 
 > **Important Free-Tier & Demo Disclosures**:
-> - **Ephemeral Storage**: The Render Free web service uses an ephemeral container filesystem; uploaded PDFs, SQLite records, and generated drafts reset on redeploy or inactivity spin-down.
-> - **Cold Starts**: After ~15 minutes of inactivity, the Render backend spins down and takes ~30–60 seconds to wake on the first request.
-> - **Pre-R1 shared identity** — The audited deployment assigned passcode visitors to one workspace. Treat all existing shared material as potentially visible to other passcode holders.
-> - **Resource Limits**: Runs on a single Render Free instance (`512 MB` RAM) with `200`-level health checks and bounded Playwright/export concurrency. Live AI generation requires `GEMINI_API_KEY` to be configured on the Render service.
+> - **Ephemeral Storage**: The Render Free web service uses an ephemeral container filesystem; uploaded PDFs, SQLite records, and generated drafts reset on redeploy or inactivity spin-down. Export your documents before leaving.
+> - **Automatic Backend Wake-Up & Cold Starts**: After ~15 minutes of inactivity, the Render backend spins down and takes ~30–60 seconds to wake on the first request. Opening the frontend automatically polls `/api/v1/status`, displays startup progress, and enters the workspace once ready.
+> - **Isolated Guest Sessions**: Visitors automatically receive an isolated temporary guest workspace backed by short-lived JWT authentication, per-guest and global daily quotas, and rate limiting.
+> - **Resource Limits**: Runs on a single Render Free instance (`512 MB` RAM) with bounded Playwright/export concurrency. Automated website capture is disabled in the hosted demo profile (`ALLOW_WEBSITE_CAPTURE=false`); manual screenshot uploads are supported.
 
 ---
 
