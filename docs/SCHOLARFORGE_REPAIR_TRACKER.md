@@ -1,0 +1,171 @@
+# ScholarForge reliability repair tracker
+
+**R0 baseline · 14 December 2026 · 50 open · 0 verified · 0 resolved**
+
+Severity and titles are copied from `SCHOLARFORGE_INDEPENDENT_AUDIT.md` in local tag `scholarforge-r0-2026-12-14`. Audit lines refer to that snapshot. The evidence column describes the original observation. It is independent of repair status. The [R0 plan](../SCHOLARFORGE_R0_REPORT.md) defines group dependencies, the acceptance tests and release decisions.
+
+| Baseline | High | Medium | Low | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Security | 4 | 3 | 0 | 7 |
+| Browser | 5 | 5 | 1 | 11 |
+| Jobs and documents | 5 | 5 | 0 | 10 |
+| Academic integrity | 4 | 5 | 0 | 9 |
+| Export | 1 | 5 | 0 | 6 |
+| Operations | 4 | 3 | 0 | 7 |
+| **Total** | **23** | **26** | **1** | **50** |
+
+No Critical findings were reported. Evidence consists of 27 reproduced outcomes, 21 confirmed code observations, one conditional hosting limitation and one suspected integration race. For UI-03, first establish a repeatable timing fixture. Record a reasoned disposition if the race cannot be reproduced. For OPS-04, a restricted profile can mitigate exposure without removing the hosting limitation.
+
+## Updating this tracker
+
+Each finding has one primary group. Other groups may supply required tests. Keep the original severity and ID unchanged. Record the repair commit, regression test identifier, environment, result and evidence location in the last column or link to a local test record. Never attach user uploads or secrets. Advance from Open to In progress, then Awaiting verification. Mark Verified only after independent reproduction, passing regression evidence and the group gate. Use Mitigated or Deferred with the residual risk when restrictions remain. Reopen on recurrence.
+
+The tests below are the original audit proposals. None is a newly executed repair test. The column headed Evidence after repair is intentionally empty at R0.
+
+## G01 · Session ownership and authentication bootstrap
+
+**R1** · Requires R0. The API and browser lack one authoritative session mode and owner.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| SEC-01 | High | Shared demo workspace exposes every reviewer's work | 126 | reproduced | Use two independent browsers. Assert separation across lists, files, versions, exports, updates, deletes and counters. | Open | — |
+| SEC-03 | Medium | Incompatible token verifiers share a configuration | 154 | reproduced | Cover demo, Supabase local and remote, mixed configuration rejection, expiry, wrong issuer, audience and key rotation. | Open | — |
+| SEC-07 | High | A missing deployment setting enables development identity | 210 | code inspection | Test missing environment, accidental non-loopback development, permitted local use and production even when a bypass flag is set. | Open | — |
+| UI-01 | High | Login misidentifies production and fails silently | 226 | reproduced | Test immediate, delayed, failed and recovered config, public entry via every route and keyboard navigation. | Open | — |
+| UI-02 | High | Invalid demo sessions trap returning users | 240 | reproduced | Test expired and malformed tokens, refresh, new tab, logout, denied storage, backend reset and no replay of POSTs. | Open | — |
+| UI-03 | Medium | Supabase restoration can race protected reads | 254 | Suspected race | Delay, reject and refresh a fake session and switch accounts while a response is pending. | Open | — |
+
+## G02 · Admission and trusted request identity
+
+**R2** · Requires G01. Membership and throttling use different trust decisions on separate paths.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| SEC-02 | High | Invite checks do not establish membership | 140 | code inspection | Cover failed signup, confirmation, direct signup, concurrent last use, repeated claim, expired code and both deployment profiles. | Open | — |
+| SEC-04 | Medium | Rate controls disagree about client identity | 168 | code inspection | Test trusted and untrusted metadata, shared proxy clients, expiry, memory bounds, preflights and 429 visibility without live traffic. | Open | — |
+
+## G03 · Availability and read recovery
+
+**R2** · Requires G01. Readiness, transport errors and data state are collapsed into one result.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| OPS-06 | Medium | Deployment profiles and readiness signals disagree | 808 | code inspection | Smoke each profile with missing and valid auth, provider unavailable, changed URL, denied origin, failed storage and public version reporting. | Open | — |
+| UI-09 | Medium | Failed reads resemble empty libraries or endless loading | 338 | code inspection | Inject 401, 403, timeout, malformed response and recovery. Assert no empty or busy state after failure. | Open | — |
+| UI-10 | Medium | Requests and polling have no bounded recovery | 352 | code inspection | Simulate a 60-second wake, offline and online events, slow uploads, reordered responses, 429 and navigation away. | Open | — |
+
+## G04 · Untrusted files and render boundaries
+
+**R3** · Requires G01, G02. Untrusted content reaches parsers, browsers and exports before a common policy limits it.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| SEC-05 | High | Browser capture lacks an enforceable network boundary | 182 | code inspection | Use offline network doubles for redirects, address changes, service workers, mixed subresources and failures. Verify zero disallowed connections. | Open | — |
+| SEC-06 | Medium | Export treats partial sanitization as a trust boundary | 196 | code inspection | Test preserved safe equations, forbidden markup removal, special author/title characters and isolated offline compilation. | Open | — |
+| DOC-05 | Medium | Image validation and export disagree on file format | 708 | reproduced | Test genuine JPEG, PNG and WebP, corrupt headers, wrong extensions and oversized dimensions. Open actual DOCX media and decode every ZIP asset. | Open | — |
+| OPS-02 | High | Upload and capture limits do not bound resource use | 752 | code inspection | Use small configurable limits for parallel uploads, rejected input, capture rollback, failed pages and quota reconciliation. | Open | — |
+
+## G05 · Shared resource capacity
+
+**R3** · Requires G03, G04. Expensive work competes directly with control and health requests.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| OPS-01 | High | Expensive requests share the API event loop without a global bound | 738 | code inspection | Record peak process-tree memory, health p95, file counts and remaining processes after success, browser failure, cancellation and repeated exports on a local constrained runner. | Open | — |
+
+## G06 · Durable document identity and revision history
+
+**R4** · Requires G01, G04. Draft names, edits, history and physical assets lack a shared ownership and revision lifecycle.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| JOB-03 | High | Full generation overwrites work without a restorable version | 410 | reproduced | Verify manual content survives via restore, edit during generation, concurrent refine, duplicate start and changed outline. | Open | — |
+| JOB-05 | Medium | Rename changes every sibling document | 438 | reproduced | Rename one of two siblings and compare dashboard, library, Studio and all export names after reload. | Open | — |
+| OPS-03 | High | Deleting records leaves private files and history behind | 766 | reproduced | Delete and replace PDFs, projects and drafts. Check quota, all related paths and history, failure recovery, correct owner and unrelated-user preservation. | Open | — |
+
+## G07 · Project selection and unsaved work
+
+**R4** · Requires G03, G06. Route selection and form state can diverge from the persisted revision and available controls.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| UI-04 | High | New project retains the previous generation target | 268 | reproduced | Test New, switching to an empty project, slow and failed loads, rapid selection and late polls in both workflows. | Open | — |
+| UI-05 | High | Switching steps loses unsaved input | 282 | reproduced | Test step changes, refresh, failed save, section switch, browser back and logout with dirty content. | Open | — |
+| UI-06 | Medium | Generate ignores unsaved outline and research changes | 296 | code inspection | Compare prompt inputs and included IDs after edits, failed save, double click and conflicting revisions. | Open | — |
+| UI-07 | High | Open cannot identify a saved document | 310 | reproduced | Open the oldest of multiple projects and duplicates, refresh, use back and handle a deleted target. | Open | — |
+| UI-08 | Low | Small screens clip primary actions | 324 | reproduced | Assert control bounding boxes at 320, 375, 390 and 768 pixels, zoomed text and pending states. | Open | — |
+| UI-11 | Medium | Form validation and mutation protection are inconsistent | 366 | code inspection | Test blank, whitespace, length boundaries, double-click, timeout after commit and cancel of deletion. | Open | — |
+
+## G08 · Job transitions and provider outcomes
+
+**R5** · Requires G03, G05, G06, G07. A task, a section and a whole document can each report a different outcome.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| JOB-01 | High | A failed worker can leave a permanent running job | 382 | reproduced | Inject non-JSON success, database interruptions and worker cancellation for both generators. Assert terminal state, released capacity and preserved sections. | Open | — |
+| JOB-02 | High | Retry declares untouched drafts complete | 396 | reproduced | Cover no failures, mixed failed and cancelled, all excluded, added chapter, manual completion and retry of a single unit. | Open | — |
+| JOB-04 | Medium | Duplicating a running draft creates an ownerless job | 424 | reproduced | Duplicate running, cancelled, failed and completed jobs. Assert no phantom job, and test simultaneous completion. | Open | — |
+| JOB-06 | Medium | Cancellation and shutdown are incomplete | 452 | code inspection | Cancel before, during and after the final provider call, retry cancelled work and simulate restart with retained and empty storage. | Open | — |
+| JOB-09 | Medium | Missing keys and failed regeneration are reported inconsistently | 494 | reproduced | Test missing selected key, only alternate configured, 429, provider timeout, partial success, recovery and quota deltas. | Open | — |
+| AI-08 | Medium | Truncated provider responses pass as complete | 622 | reproduced | Mock length stops, blocked content, invalid JSON, empty outputs, 429 with retry guidance, 503, prolonged timeouts and lost responses. | Open | — |
+
+## G09 · Budget reservation and concurrency
+
+**R5** · Requires G05, G08. Expensive operations do not share a durable admission and settlement record.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| JOB-07 | High | Token budgets are admission checks rather than spending limits | 466 | reproduced | Run parallel reports and papers near both limits, include refinement and review, absent usage, midnight rollover and retry reconciliation. | Open | — |
+| JOB-08 | High | Partial refinement writes are invisible to accounting | 480 | reproduced | Fail on the second call, retry without duplicating the first and verify versions, cost, exclusion and current text. | Open | — |
+| JOB-10 | Medium | Concurrent work is counted inconsistently | 508 | code inspection | Use barriers across start, regenerate, refine and validation, plus two processes on a disposable database. Assert both daily count and peak in-flight work. | Open | — |
+
+## G10 · Source identity, evidence and validation
+
+**R6** · Requires G06, G08. Approval, evidence access, claim attribution and readiness depend on mutable library state.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| AI-01 | High | Submission readiness misses unresolved sections and citations | 524 | reproduced | Test missing sources, missing authors, grouped and author-year references, exclusions, edits after validation and switching papers. | Open | — |
+| AI-02 | High | Removing a source silently changes what a claim cites | 538 | reproduced | Change approval, metadata and order after generation, duplicate a draft, export every format and compare each claim's resolved source. | Open | — |
+| AI-03 | High | Full text and verified status overstate evidence | 552 | reproduced | Test empty, scanned, irrelevant, late-page and valid PDFs, manual metadata, more than 15 sources and disclosure without sign-off. | Open | — |
+| AI-09 | Medium | Partial research search results can become permanent | 636 | code inspection | Test partial outage then recovery, empty responses, DOI normalization, timeout and cache expiry. Live provider coverage remains unverified. | Open | — |
+
+## G11 · Generation context and protected facts
+
+**R6** · Requires G09, G10. Prompt instructions substitute for traceable evidence and invariant checks across writing paths.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| AI-04 | High | Refinement accepts changed measurements and citations | 566 | reproduced | Use adversarial offline edits with changed units, dropped negation, swapped sources, marker substitutions and legitimate paraphrases. | Open | — |
+| AI-05 | Medium | A generated architecture diagram invents components | 580 | reproduced | Compare CLI, static site, monolith and multi-service fixtures. Assert no unsupported entities or edges and flag unknown diagram syntax. | Open | — |
+| AI-06 | Medium | Uploaded supporting evidence may never reach the model | 594 | code inspection | Use unique sentinels per format, verify both pipelines, unsupported format messaging, privacy isolation and deterministic truncation. | Open | — |
+| AI-07 | Medium | Context coverage changes between generation paths | 608 | code inspection | Snapshot prompts for full, retry and regeneration paths. Evaluate contradictions, hostile instruction-like evidence and unsupported claims with human scoring on authorized outputs. | Open | — |
+
+## G12 · Document representation and format fidelity
+
+**R7** · Requires G04, G05, G10, G11. Studio, preflight and writers independently interpret content, assets and completeness.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| DOC-01 | High | LaTeX can lose the entire reference section | 652 | reproduced | Inspect source and compile in an isolated TeX environment. Fail on unresolved citations, lost manual references, missing assets, malformed metadata and unsupported styles. | Open | — |
+| DOC-02 | Medium | Studio preview and exported evidence diverge | 666 | code inspection | Snapshot included IDs, captions, figure counts, table cells and missing files across preview, PDF, DOCX and LaTeX. | Open | — |
+| DOC-03 | Medium | Preflight readiness and progress overstate completion | 680 | reproduced | Test empty, partial, stale, edited, excluded and reviewed documents. Compare status, labels and all output formats. | Open | — |
+| DOC-04 | Medium | Reports generate two tables of contents | 694 | reproduced | Inspect multi-page contents, repeated and wrapped titles, section breaks, page numbering after reflow and Word field refresh. | Open | — |
+| DOC-06 | Medium | Venue presets provide limited formatting fidelity | 722 | code inspection | Compare fixtures with authorized venue templates, including title and author formatting, columns, captions, math, citations and reference ordering. | Open | — |
+
+## G13 · Persistence and recovery profiles
+
+**R8** · Requires G03, G06, G08, G12. The durability promised by the UI and backup guide differs from the storage actually mounted.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| OPS-04 | High | Backend reset destroys saved work on the declared free tier | 780 | infrastructure limitation on declared tier | Simulate reset with a still-valid session, warn of lost state, test offline snapshot restore and recovery with retained data. | Open | — |
+| OPS-05 | Medium | Backup instructions target the wrong volume by default | 794 | code inspection | Run two named projects. Back up the intended one, restore to a fresh sandbox and verify database integrity, row counts, asset hashes and isolation. | Open | — |
+
+## G14 · Repeatable packaging and Windows startup
+
+**R8** · Requires G03, G08, G13. Installation, launch and distribution use different runtime and configuration assumptions.
+
+| ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
+| --- | --- | --- | ---: | --- | --- | --- | --- |
+| OPS-07 | Medium | Clean installs and repeatable testing are not assured | 822 | code inspection | Rebuild from clean Windows and Linux environments, compare versions, run the offline suite and validate standalone assets and route hydration. | Open | — |
