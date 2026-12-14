@@ -875,6 +875,15 @@ export interface ExportPreflightResponse {
   warnings: string[];
   unsupported_formatting_notes: string[];
   unresolved_review_flags: number;
+  validation_stale?: boolean;
+  structural_validation_passed?: boolean;
+  structurally_complete?: boolean;
+  completed_sections?: number;
+  total_included_sections?: number;
+  draft_status?: string;
+  evidence_requires_review?: boolean;
+  author_review_required?: boolean;
+  withdrawn_citations?: string[];
 }
 
 export function listSavedDocuments(

@@ -151,22 +151,32 @@ function StudioInner() {
 
   const sections = React.useMemo(() => {
     if (workspaceType === "project_report" && reportDraft) {
-      return reportDraft.chapters.map((c) => ({
-        id: c.id,
-        key: c.section_key,
-        title: c.title,
-        status: c.status,
-        content: c.content_markdown,
-      }));
+      return reportDraft.chapters
+        .filter((c) => c.include_in_report)
+        .map((c) => ({
+          id: c.id,
+          key: c.section_key,
+          title: c.title,
+          status: c.status,
+          content: c.content_markdown,
+          dataTable: "",
+          mermaid: c.mermaid_diagram || "",
+          screenshots: c.placed_screenshots || [],
+        }));
     }
     if (workspaceType === "research_paper" && paperDraft) {
-      return paperDraft.sections.map((s) => ({
-        id: s.id,
-        key: s.section_key,
-        title: s.title,
-        status: s.status,
-        content: s.content_markdown,
-      }));
+      return paperDraft.sections
+        .filter((s) => s.include_in_paper)
+        .map((s) => ({
+          id: s.id,
+          key: s.section_key,
+          title: s.title,
+          status: s.status,
+          content: s.content_markdown,
+          dataTable: s.data_table_markdown || "",
+          mermaid: s.mermaid_chart || "",
+          screenshots: [] as Array<{ id: string; figure_label: string; title: string; caption: string }>,
+        }));
     }
     return [];
   }, [workspaceType, reportDraft, paperDraft]);
@@ -587,7 +597,12 @@ function StudioInner() {
                 />
               ) : previewScope === "full" ? (
                 <div className="space-y-8">
-                  {sections.map((sec, idx) => (
+                  <p className="text-[11px] italic text-black/60">
+                    Draft preview — only included sections are shown; TOC pagination, two-column layout, and rasterized diagrams are finalized on export.
+                  </p>
+                  {sections
+                    .filter((sec) => !(workspaceType === "project_report" && (sec.key === "title_page" || sec.key === "table_of_contents")))
+                    .map((sec, idx) => (
                     <article key={sec.id} className="space-y-3">
                       <h2
                         className="serif border-b border-black/10 pb-1 text-xl font-medium"
@@ -596,6 +611,21 @@ function StudioInner() {
                         {idx + 1}. {sec.title}
                       </h2>
                       <FormattedMarkdown content={sec.content} />
+                      {sec.dataTable ? <FormattedMarkdown content={sec.dataTable} /> : null}
+                      {sec.mermaid ? (
+                        <p className="rounded border border-black/10 bg-black/[0.03] px-3 py-2 text-[11px] text-black/70">
+                          [Diagram included on export for {sec.title}]
+                        </p>
+                      ) : null}
+                      {sec.screenshots.length > 0 ? (
+                        <div className="space-y-1 text-[11px] text-black/70">
+                          {sec.screenshots.map((shot) => (
+                            <p key={shot.id}>
+                              <strong>{shot.figure_label}:</strong> {shot.caption}
+                            </p>
+                          ))}
+                        </div>
+                      ) : null}
                     </article>
                   ))}
                 </div>

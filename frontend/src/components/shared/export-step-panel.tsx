@@ -176,11 +176,18 @@ export function ExportStepPanel({
 
       {preflight ? (
         <div className="space-y-3 rounded-md border border-border bg-card p-5 text-xs">
-          <div className="flex items-center gap-2 font-medium text-foreground">
-            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-            <span>
-              Pre-Export Review ({preflight.unresolved_review_flags} unresolved{" "}
-              <code className="font-mono">[REVIEW REQUIRED]</code> markers)
+          <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-foreground">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              <span>
+                Pre-Export Review ({preflight.unresolved_review_flags} unresolved{" "}
+                <code className="font-mono">[REVIEW REQUIRED]</code> markers)
+              </span>
+            </div>
+            <span className="text-[11px] font-normal text-muted-foreground">
+              {preflight.completed_sections ?? 0}/{preflight.total_included_sections ?? 0} sections complete ·{" "}
+              {preflight.structurally_complete ? "Structurally Complete" : "Draft Only"}
+              {preflight.validation_stale ? " · Validation Stale" : ""}
             </span>
           </div>
 

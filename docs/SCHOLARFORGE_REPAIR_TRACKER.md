@@ -1,5 +1,9 @@
 # ScholarForge reliability repair tracker
 
+**R7 · 14 December 2026 · 3 open · 46 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
+
+Open by severity — 1 High, 2 Medium and 0 Low (plus `SEC-05` High mitigated). The [R7 verification report](../SCHOLARFORGE_R7_REPORT.md) records root causes, changed files, tests and limits for each G12 finding (`112` backend cases and `26` Chromium cases passing on Windows; no deployment, push, or live AI calls; local TeX compilation unverified due to no installed TeX compiler).
+
 **R6 · 14 December 2026 · 8 open · 41 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
 
 Open by severity — 4 High, 4 Medium and 0 Low (plus `SEC-05` High mitigated). The [R6 verification report](../SCHOLARFORGE_R6_REPORT.md) records root causes, changed files, tests and limits for each G10 and G11 finding (`109` backend cases and `26` Chromium cases passing on Windows; no deployment, push, or live AI calls).
@@ -171,11 +175,11 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| DOC-01 | High | LaTeX can lose the entire reference section | 652 | reproduced | Inspect source and compile in an isolated TeX environment. Fail on unresolved citations, lost manual references, missing assets, malformed metadata and unsupported styles. | Open | — |
-| DOC-02 | Medium | Studio preview and exported evidence diverge | 666 | code inspection | Snapshot included IDs, captions, figure counts, table cells and missing files across preview, PDF, DOCX and LaTeX. | Open | — |
-| DOC-03 | Medium | Preflight readiness and progress overstate completion | 680 | reproduced | Test empty, partial, stale, edited, excluded and reviewed documents. Compare status, labels and all output formats. | Open | — |
-| DOC-04 | Medium | Reports generate two tables of contents | 694 | reproduced | Inspect multi-page contents, repeated and wrapped titles, section breaks, page numbering after reflow and Word field refresh. | Open | — |
-| DOC-06 | Medium | Venue presets provide limited formatting fidelity | 722 | code inspection | Compare fixtures with authorized venue templates, including title and author formatting, columns, captions, math, citations and reference ordering. | Open | — |
+| DOC-01 | High | LaTeX can lose the entire reference section | 652 | reproduced | Inspect source and compile in an isolated TeX environment. Fail on unresolved citations, lost manual references, missing assets, malformed metadata and unsupported styles. | Verified | [Manual ref retention, `\cite{key}` linking, `references.bib` styles, asset guards (`pdflatex` unverified)](../SCHOLARFORGE_R7_REPORT.md#doc-01) · R7 |
+| DOC-02 | Medium | Studio preview and exported evidence diverge | 666 | code inspection | Snapshot included IDs, captions, figure counts, table cells and missing files across preview, PDF, DOCX and LaTeX. | Verified | [Included-only Studio preview, data tables/diagrams/captions & paper screenshot export](../SCHOLARFORGE_R7_REPORT.md#doc-02) · R7 |
+| DOC-03 | Medium | Preflight readiness and progress overstate completion | 680 | reproduced | Test empty, partial, stale, edited, excluded and reviewed documents. Compare status, labels and all output formats. | Verified | [Downloadable vs `structurally_complete` preflight, LaTeX draft banner & Studio indicators](../SCHOLARFORGE_R7_REPORT.md#doc-03) · R7 |
+| DOC-04 | Medium | Reports generate two tables of contents | 694 | reproduced | Inspect multi-page contents, repeated and wrapped titles, section breaks, page numbering after reflow and Word field refresh. | Verified | [Single renderer-owned title & TOC; duplicate `title_page`/`table_of_contents` omitted](../SCHOLARFORGE_R7_REPORT.md#doc-04) · R7 |
+| DOC-06 | Medium | Venue presets provide limited formatting fidelity | 722 | code inspection | Compare fixtures with authorized venue templates, including title and author formatting, columns, captions, math, citations and reference ordering. | Verified | [Explicit venue fidelity disclosures & per-venue `\bibliographystyle` mapping](../SCHOLARFORGE_R7_REPORT.md#doc-06) · R7 |
 
 ## G13 · Persistence and recovery profiles
 

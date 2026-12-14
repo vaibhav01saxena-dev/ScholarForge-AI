@@ -505,6 +505,10 @@ class ExportPreflightResponse(BaseModel):
     unresolved_review_flags: int = 0
     validation_stale: bool = False
     structural_validation_passed: bool = False
+    structurally_complete: bool = False
+    completed_sections: int = 0
+    total_included_sections: int = 0
+    draft_status: str = ""
     evidence_requires_review: bool = True
     author_review_required: bool = True
     withdrawn_citations: list[str] = Field(default_factory=list)

@@ -256,6 +256,10 @@ class ExportBundle:
     structural_validation_passed: bool = True
     evidence_requires_review: bool = False
     withdrawn_citations: list[str] = field(default_factory=list)
+    structurally_complete: bool = False
+    completed_sections: int = 0
+    total_included_sections: int = 0
+    citation_keys: list[str] = field(default_factory=list)
 
 
 _ALLOWED_HTML_TAGS = {
@@ -973,6 +977,10 @@ async def build_export_bundle(
         unsupported_notes.append(
             "IEEE two-column layout is approximated in PDF/DOCX and uses IEEEtran class structure in LaTeX."
         )
+    elif venue_format in {"acm", "apa", "lncs"}:
+        unsupported_notes.append(
+            f"Venue preset '{venue_format.upper()}' uses single-column draft layout in PDF/DOCX and standard article/bibliography approximations in LaTeX; verify against official publisher class files before submission."
+        )
 
     draft_status = draft["status"]
     is_draft = draft_status != "completed"
@@ -984,11 +992,36 @@ async def build_export_bundle(
         )
 
     unresolved_flags = 0
+    completed_sections = 0
     sections: list[ExportSection] = []
     diagram_idx = 0
     global_fig_num = 0
 
-    for sec_idx, s in enumerate(raw_sections, start=1):
+    # DOC-04: Renderer owns cover header and TOC for project reports; skip duplicate title_page/table_of_contents sections
+    effective_rows = [
+        s
+        for s in raw_sections
+        if not (
+            workspace_type == "project_report"
+            and dict(s).get("section_key") in {"title_page", "table_of_contents"}
+        )
+    ]
+
+    # DOC-02: Determine target section in research papers to attach selected project screenshots
+    paper_shot_target_key = ""
+    if workspace_type == "research_paper" and shots_by_id:
+        eff_keys = [dict(s).get("section_key") for s in effective_rows]
+        for cand in ("results", "methodology", "implementation"):
+            if cand in eff_keys:
+                paper_shot_target_key = cand
+                break
+        if not paper_shot_target_key:
+            for k in eff_keys:
+                if k not in {"title_keywords", "abstract", "references", "ai_disclosure"}:
+                    paper_shot_target_key = k
+                    break
+
+    for sec_idx, s in enumerate(effective_rows, start=1):
         s_dict = dict(s)
         mermaid_code = s_dict.get("mermaid_diagram") or s_dict.get("mermaid_chart") or ""
         raw_content = s_dict.get("content_markdown") or ""
@@ -1003,6 +1036,8 @@ async def build_export_bundle(
             warnings.append(
                 f"Section '{s_dict['title']}' is {s_dict.get('status', 'incomplete')} and requires review."
             )
+        elif s_dict.get("status") == "completed" and content.strip():
+            completed_sections += 1
 
         images: list[ExportImageAsset] = []
         if workspace_type == "project_report":
@@ -1027,6 +1062,30 @@ async def build_export_bundle(
                         ExportImageAsset(
                             filename=asset_name,
                             caption=fig["caption"],
+                            figure_label=f"Figure {global_fig_num}",
+                            png_bytes=raw_img,
+                        )
+                    )
+        elif workspace_type == "research_paper" and s_dict.get("section_key") == paper_shot_target_key:
+            for sid_key, shot in list(shots_by_id.items())[:5]:
+                if Path(shot["file_path"]).exists():
+                    raw_img = Path(shot["file_path"]).read_bytes()
+                    ext = Path(shot["file_path"]).suffix.lower() or ".png"
+                    asset_name = f"{sid_key}{'.webp' if ext == '.webp' else '.png'}"
+                    if ext in {".jpg", ".jpeg"} and raw_img.startswith(b"\xff\xd8\xff"):
+                        try:
+                            jdoc = fitz.open(stream=raw_img, filetype="jpeg")
+                            try:
+                                raw_img = jdoc[0].get_pixmap(alpha=False).tobytes("png")
+                            finally:
+                                jdoc.close()
+                        except Exception:
+                            continue
+                    global_fig_num += 1
+                    images.append(
+                        ExportImageAsset(
+                            filename=asset_name,
+                            caption=shot.get("description") or shot.get("title") or "Figure",
                             figure_label=f"Figure {global_fig_num}",
                             png_bytes=raw_img,
                         )
@@ -1117,6 +1176,7 @@ async def build_export_bundle(
         idx_to_id = {idx: str(c["id"]) for idx, c in enumerate(cit_dicts, start=1) if c.get("id")}
         withdrawn_by_slot = {}
 
+    reordered_cits = list(cit_dicts)
     bib_entries = [
         format_bibliography_entry(idx, c, citation_style)
         for idx, c in enumerate(cit_dicts, start=1)
@@ -1250,6 +1310,17 @@ async def build_export_bundle(
     inst = ", ".join(
         part for part in [project["department"], project["university"]] if part
     )
+    total_included = len(sections)
+    structurally_complete = (
+        (not is_draft)
+        and (total_included > 0)
+        and (completed_sections == total_included)
+        and (not withdrawn_citations)
+    )
+    citation_keys = [
+        re.sub(r"[^A-Za-z0-9_:-]", "", str(c.get("citation_key") or f"ref{idx}")) or f"ref{idx}"
+        for idx, c in enumerate(reordered_cits, start=1)
+    ]
     return ExportBundle(
         workspace_type=workspace_type,
         draft_id=draft_id,
@@ -1271,9 +1342,13 @@ async def build_export_bundle(
         unsupported_notes=unsupported_notes,
         unresolved_flags=unresolved_flags,
         validation_stale=validation_stale,
-        structural_validation_passed=not withdrawn_citations and len(sections) > 0,
-        evidence_requires_review=unresolved_flags > 0 or bool(withdrawn_citations) or is_draft,
+        structural_validation_passed=structurally_complete,
+        structurally_complete=structurally_complete,
+        completed_sections=completed_sections,
+        total_included_sections=total_included,
+        evidence_requires_review=unresolved_flags > 0 or bool(withdrawn_citations) or not structurally_complete,
         withdrawn_citations=withdrawn_citations,
+        citation_keys=citation_keys,
     )
 
 
@@ -1285,6 +1360,10 @@ def get_export_preflight(bundle: ExportBundle) -> ExportPreflightResponse:
         unresolved_review_flags=bundle.unresolved_flags,
         validation_stale=bundle.validation_stale,
         structural_validation_passed=bundle.structural_validation_passed,
+        structurally_complete=bundle.structurally_complete,
+        completed_sections=bundle.completed_sections,
+        total_included_sections=bundle.total_included_sections,
+        draft_status=bundle.draft_status,
         evidence_requires_review=bundle.evidence_requires_review,
         author_review_required=True,
         withdrawn_citations=bundle.withdrawn_citations,
@@ -1583,6 +1662,27 @@ def build_docx_bytes(bundle: ExportBundle) -> bytes:
     return out.getvalue()
 
 
+def _latex_convert_citations(text: str, citation_keys: list[str]) -> str:
+    """Replace [1], [1, 2] with \\cite{key1,key2} and preserve [UNRESOLVED:...] tokens (DOC-01)."""
+    if not citation_keys:
+        return text
+
+    def _repl(m: re.Match) -> str:
+        raw = m.group(1)
+        keys: list[str] = []
+        for part in raw.split(","):
+            part = part.strip()
+            if part.isdigit():
+                idx = int(part)
+                if 1 <= idx <= len(citation_keys):
+                    keys.append(citation_keys[idx - 1])
+        if not keys:
+            return m.group(0)
+        return "@@CITE:" + ",".join(keys) + ":CITE@@"
+
+    return re.sub(r"\[(\d+(?:\s*,\s*\d+)*)\]", _repl, text)
+
+
 def build_latex_zip_bytes(bundle: ExportBundle) -> bytes:
     """Generate LaTeX source ZIP with main.tex, references.bib, and assets/*.png."""
     doc_class = (
@@ -1599,17 +1699,27 @@ def build_latex_zip_bytes(bundle: ExportBundle) -> bytes:
         r"\usepackage{graphicx}",
         r"\usepackage{hyperref}",
         r"\usepackage{booktabs}",
+    ]
+    if bundle.citation_style == "apa":
+        tex_lines.append(r"\usepackage{natbib}")
+    tex_lines.extend([
         f"\\title{{{escape_latex(bundle.title)}}}",
         f"\\author{{{escape_latex(bundle.authors)}}}",
         r"\begin{document}",
         r"\maketitle",
-    ]
+    ])
+    if bundle.is_draft:
+        tex_lines.append(
+            f"\\noindent\\fbox{{\\parbox{{0.96\\linewidth}}{{\\textbf{{DRAFT ({escape_latex(bundle.draft_status.upper())}):}} "
+            "One or more sections are incomplete or require author review.}}"
+        )
     if not is_ieee:
         tex_lines.extend([r"\tableofcontents", r"\newpage"])
 
     assets: dict[str, bytes] = {}
+    has_structured_bib = bool(bundle.bibtex_entries)
     for sec in bundle.sections:
-        if sec.section_key == "references":
+        if sec.section_key == "references" and has_structured_bib:
             continue
         tex_lines.append(f"\\section{{{escape_latex(sec.title)}}}")
         combined = sec.content_markdown
@@ -1626,7 +1736,14 @@ def build_latex_zip_bytes(bundle: ExportBundle) -> bytes:
                 and ln.strip().count("|") >= 3
             )
         ]
-        tex_lines.append(_escape_latex_preserving_math("\n".join(plain_lines)))
+        prose_src = _latex_convert_citations("\n".join(plain_lines), bundle.citation_keys)
+        escaped_prose = _escape_latex_preserving_math(prose_src)
+        escaped_prose = re.sub(
+            r"@@CITE:([A-Za-z0-9_:,-]+):CITE@@",
+            lambda m: f"\\cite{{{m.group(1)}}}",
+            escaped_prose,
+        )
+        tex_lines.append(escaped_prose)
 
         for tbl in tables:
             if not tbl:
@@ -1644,6 +1761,11 @@ def build_latex_zip_bytes(bundle: ExportBundle) -> bytes:
             tex_lines.append(r"\end{table}")
 
         for img in sec.images:
+            if not img.png_bytes:
+                tex_lines.append(
+                    f"\\textit{{[{escape_latex(img.figure_label)}: asset unavailable — {escape_latex(img.caption)}]}}"
+                )
+                continue
             asset_path = f"assets/{img.filename}"
             assets[asset_path] = img.png_bytes
             tex_lines.append(r"\begin{figure}[htbp]\centering")
@@ -1654,7 +1776,14 @@ def build_latex_zip_bytes(bundle: ExportBundle) -> bytes:
             tex_lines.append(r"\end{figure}")
 
     if bundle.bibtex_entries:
-        tex_lines.append(r"\bibliographystyle{IEEEtran}")
+        bib_style_map = {
+            "ieee": "IEEEtran",
+            "acm": "ACM-Reference-Format",
+            "apa": "apalike",
+            "lncs": "splncs04",
+        }
+        bib_style = bib_style_map.get(bundle.citation_style, "IEEEtran")
+        tex_lines.append(f"\\bibliographystyle{{{bib_style}}}")
         tex_lines.append(r"\bibliography{references}")
 
     tex_lines.append(r"\end{document}")
