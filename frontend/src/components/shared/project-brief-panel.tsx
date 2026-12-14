@@ -74,10 +74,64 @@ const EMPTY_FORM: Omit<ProjectPayload, "workspace_type"> = {
   reference_ids: [],
 };
 
-const UNSAVED_BRIEF_CACHE = new Map<string, Omit<ProjectPayload, "workspace_type">>();
+interface CachedBriefEntry {
+  form: Omit<ProjectPayload, "workspace_type">;
+  baseUpdatedAt: string;
+}
+
+const UNSAVED_BRIEF_CACHE = new Map<string, CachedBriefEntry>();
+
+function readCachedBrief(key: string): CachedBriefEntry | null {
+  const mem = UNSAVED_BRIEF_CACHE.get(key);
+  if (mem) return mem;
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedBriefEntry;
+    if (parsed && parsed.form && typeof parsed.baseUpdatedAt === "string") {
+      UNSAVED_BRIEF_CACHE.set(key, parsed);
+      return parsed;
+    }
+  } catch {
+    // Ignore storage access errors in restricted browser contexts
+  }
+  return null;
+}
+
+function writeCachedBrief(key: string, entry: CachedBriefEntry) {
+  UNSAVED_BRIEF_CACHE.set(key, entry);
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(key, JSON.stringify(entry));
+  } catch {
+    // Ignore quota or storage denial errors
+  }
+}
+
+function deleteCachedBrief(key: string) {
+  UNSAVED_BRIEF_CACHE.delete(key);
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(key);
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export function clearUnsavedBriefCache() {
   UNSAVED_BRIEF_CACHE.clear();
+  if (typeof window === "undefined") return;
+  try {
+    for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
+      const k = window.sessionStorage.key(i);
+      if (k && k.startsWith("sf-brief:")) {
+        window.sessionStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function ProjectBriefPanel({
@@ -132,7 +186,7 @@ export function ProjectBriefPanel({
         setProjects(projList);
         setReferences(refList);
 
-        const cachedNewOnMount = UNSAVED_BRIEF_CACHE.get(storageKeyFor("new"));
+        const cachedNewOnMount = readCachedBrief(storageKeyFor("new"));
         if (projList.length > 0 && !(selectedProjectIdRef.current === null && cachedNewOnMount)) {
           const initialId = selectedProjectIdRef.current;
           const preferred =
@@ -140,9 +194,15 @@ export function ProjectBriefPanel({
             projList[0];
           setActiveId(preferred.id);
           onActiveProjectChange?.(preferred.id);
-          let restoredForm: Omit<ProjectPayload, "workspace_type"> | null = null;
-          restoredForm = UNSAVED_BRIEF_CACHE.get(storageKeyFor(preferred.id)) ?? null;
+          const cachedEntry = readCachedBrief(storageKeyFor(preferred.id));
+          const restoredForm =
+            cachedEntry && cachedEntry.baseUpdatedAt === preferred.updated_at
+              ? cachedEntry.form
+              : null;
           setDirty(Boolean(restoredForm));
+          if (restoredForm) {
+            setStatusMsg("Restored unsaved brief changes from this browser session.");
+          }
           setFormState(
             restoredForm ?? {
               title: preferred.title,
@@ -182,10 +242,11 @@ export function ProjectBriefPanel({
             reportTemplate: preferred.report_template,
           });
         } else {
-          const cachedNew = UNSAVED_BRIEF_CACHE.get(storageKeyFor("new"));
+          const cachedNew = readCachedBrief(storageKeyFor("new"))?.form ?? null;
           if (cachedNew) {
             setFormState(cachedNew);
             setDirty(true);
+            setStatusMsg("Restored unsaved brief changes from this browser session.");
           }
         }
       })
@@ -208,8 +269,48 @@ export function ProjectBriefPanel({
 
   React.useEffect(() => {
     if (!dirty) return;
-    UNSAVED_BRIEF_CACHE.set(storageKeyFor(activeId), form);
-  }, [dirty, form, activeId, storageKeyFor]);
+    const activeProj = projects.find((p) => p.id === activeId);
+    writeCachedBrief(storageKeyFor(activeId), {
+      form,
+      baseUpdatedAt: activeProj?.updated_at ?? "",
+    });
+  }, [dirty, form, activeId, projects, storageKeyFor]);
+
+  const handleDiscardRecovered = () => {
+    deleteCachedBrief(storageKeyFor(activeId));
+    setDirty(false);
+    setStatusMsg("Discarded unsaved local changes.");
+    if (activeId === "new") {
+      setFormState({
+        ...EMPTY_FORM,
+        venue_format: venueFormat,
+        citation_style: citationStyle,
+        report_template: reportTemplate,
+      });
+    } else {
+      const found = projects.find((p) => p.id === activeId);
+      if (found) {
+        setFormState({
+          title: found.title,
+          description: found.description,
+          objectives: found.objectives,
+          problem_statement: found.problem_statement,
+          tech_stack: found.tech_stack,
+          implemented_features: found.implemented_features,
+          student_name: found.student_name,
+          student_id: found.student_id,
+          university: found.university,
+          department: found.department,
+          supervisor_name: found.supervisor_name,
+          custom_instructions: found.custom_instructions,
+          venue_format: found.venue_format,
+          citation_style: found.citation_style,
+          report_template: found.report_template,
+          reference_ids: found.reference_ids,
+        });
+      }
+    }
+  };
 
   const handleSelectProject = (id: string) => {
     setStatusMsg(null);
@@ -217,7 +318,7 @@ export function ProjectBriefPanel({
     if (id === "new") {
       setActiveId("new");
       onActiveProjectChange?.(null);
-      const restoredNew = UNSAVED_BRIEF_CACHE.get(storageKeyFor("new")) ?? null;
+      const restoredNew = readCachedBrief(storageKeyFor("new"))?.form ?? null;
       setDirty(Boolean(restoredNew));
       setFormState(
         restoredNew ?? {
@@ -236,7 +337,11 @@ export function ProjectBriefPanel({
     if (!found) return;
     setActiveId(found.id);
     onActiveProjectChange?.(found.id);
-    const restoredExisting = UNSAVED_BRIEF_CACHE.get(storageKeyFor(found.id)) ?? null;
+    const cachedEntry = readCachedBrief(storageKeyFor(found.id));
+    const restoredExisting =
+      cachedEntry && cachedEntry.baseUpdatedAt === found.updated_at
+        ? cachedEntry.form
+        : null;
     setDirty(Boolean(restoredExisting));
     setFormState(
       restoredExisting ?? {
@@ -297,11 +402,11 @@ export function ProjectBriefPanel({
         setProjects((prev) => [saved, ...prev]);
         setActiveId(saved.id);
         onActiveProjectChange?.(saved.id);
-        UNSAVED_BRIEF_CACHE.delete(storageKeyFor("new"));
+        deleteCachedBrief(storageKeyFor("new"));
       } else {
         saved = await updateProject(activeId, payload);
         setProjects((prev) => prev.map((p) => (p.id === saved.id ? saved : p)));
-        UNSAVED_BRIEF_CACHE.delete(storageKeyFor(saved.id));
+        deleteCachedBrief(storageKeyFor(saved.id));
       }
       setDirty(false);
       setSupportingDocs(saved.supporting_docs);
@@ -428,6 +533,16 @@ export function ProjectBriefPanel({
             <FolderPlus className="h-3.5 w-3.5" />
             New
           </Button>
+          {dirty ? (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleDiscardRecovered}
+              title="Discard unsaved changes"
+            >
+              Discard Unsaved
+            </Button>
+          ) : null}
         </div>
 
         <div className="flex items-center gap-2">

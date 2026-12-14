@@ -50,6 +50,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const lock = React.useCallback((mode: Mode, message?: string) => {
     begin();
+    clearUnsavedBriefCache();
     if (mode === "local") {
       setState(prev => ({ ...prev, status: "offline", mode }));
       return;

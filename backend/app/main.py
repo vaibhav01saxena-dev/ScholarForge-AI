@@ -1,7 +1,10 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router as api_router
 from app.core.config import settings
@@ -51,3 +54,46 @@ def health_check() -> dict[str, str]:
 
 
 app.include_router(api_router, prefix="/api/v1")
+
+
+def _mount_static_frontend(target_app: FastAPI) -> None:
+    raw_dir = (settings.serve_static_dir or "").strip()
+    if not raw_dir:
+        return
+    static_root = Path(raw_dir).resolve()
+    if not (static_root.is_dir() and (static_root / "index.html").is_file()):
+        return
+
+    next_assets = static_root / "_next"
+    if next_assets.is_dir():
+        target_app.mount("/_next", StaticFiles(directory=str(next_assets)), name="next_assets")
+
+    @target_app.get("/{full_path:path}", include_in_schema=False)
+    def serve_static_route(full_path: str):
+        if full_path.startswith(("api/", "health", "docs", "redoc", "openapi.json")):
+            raise HTTPException(status_code=404, detail="Not found.")
+        rel = full_path.strip("/")
+        candidates = (
+            [static_root / "index.html"]
+            if not rel
+            else [
+                static_root / rel,
+                static_root / f"{rel}.html",
+                static_root / rel / "index.html",
+            ]
+        )
+        for cand in candidates:
+            try:
+                resolved = cand.resolve()
+                resolved.relative_to(static_root)
+            except (OSError, ValueError):
+                continue
+            if resolved.is_file():
+                return FileResponse(resolved)
+        not_found = static_root / "404.html"
+        if not_found.is_file():
+            return FileResponse(not_found, status_code=404)
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+
+_mount_static_frontend(app)

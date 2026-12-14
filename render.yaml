@@ -1,0 +1,44 @@
+services:
+  # Preferred Render Free Backend: FastAPI + Chromium PDF export
+  - type: web
+    name: scholarforge-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /api/v1/status
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEV_AUTH_BYPASS
+        value: "false"
+      - key: HOSTED_DEMO_MODE
+        value: "true"
+      - key: ALLOW_WEBSITE_CAPTURE
+        value: "false"
+      - key: AI_PROVIDER
+        value: gemini
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: CORS_ORIGINS
+        sync: false
+      - key: DEMO_ACCESS_CODE
+        sync: false
+      - key: DEMO_JWT_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+
+  # Preferred Render Free Frontend: Static Exported Next.js (no production Node server)
+  - type: web
+    name: scholarforge-web
+    runtime: static
+    buildCommand: cd frontend && npm ci && SF_STATIC_EXPORT=1 npm run build
+    staticPublishPath: ./frontend/out
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: NEXT_PUBLIC_API_URL
+        sync: false

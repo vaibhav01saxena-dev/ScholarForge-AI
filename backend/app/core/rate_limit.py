@@ -99,7 +99,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._hits = Window(max_requests, 3600, 1024, window_seconds)
 
     async def dispatch(self, request: Request, call_next):
-        if request.url.path == "/health":
+        path = request.url.path
+        if path == "/health" or path.startswith("/_next/") or path == "/icon.svg":
             return await call_next(request)
         started = time.monotonic()
         client = client_identity(request)

@@ -58,6 +58,7 @@ def get_platform_status() -> dict[str, object]:
         "platform": "ScholarForge AI", "ready": True, "version": settings.app_version,
         "revision": revision if re.fullmatch(r"[0-9a-fA-F]{7,64}", revision) else None,
         "auth_mode": mode,
+        "persistence_mode": "ephemeral_hosted" if settings.hosted_demo_mode else "persistent_local",
         "storage": {"database": "sqlite", "ready": True},
         "modules": {k: {"status": "ready", "ai_enabled": configured}
                     for k in ("project_report", "research_paper")},

@@ -1,10 +1,12 @@
 import type { NextConfig } from "next";
 
+const isStaticExport = process.env.SF_STATIC_EXPORT === "1";
+
 const nextConfig: NextConfig = {
-  /* config options here */
-  output: "standalone",
-  cacheComponents: true,
-  partialPrefetching: true,
+  output: isStaticExport ? "export" : "standalone",
+  ...(isStaticExport
+    ? { images: { unoptimized: true } }
+    : { cacheComponents: true, partialPrefetching: true }),
   turbopack: {
     rules: {
       "*.css": {

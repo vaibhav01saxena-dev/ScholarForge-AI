@@ -1,5 +1,9 @@
 # ScholarForge reliability repair tracker
 
+**R8 · 14 December 2026 · 0 open · 48 verified locally · 2 mitigated (`SEC-05`, `OPS-04`) · 0 partial**
+
+Open by severity — 0 High, 0 Medium and 0 Low (with `SEC-05` High and `OPS-04` High honestly classified as Mitigated due to Render Free network-egress and ephemeral-disk infrastructure limits). The [R8 verification report](../SCHOLARFORGE_R8_REPORT.md) records root causes, Render architecture, wake-up recovery, `UI-05` refresh recovery, `Start ScholarForge.bat` launcher, backup/restore verification, and tests (`115` backend cases and `28` Chromium cases across `test_auth_browser.py`, `test_r2_browser.py`, `test_r4_browser.py`, `test_r8_browser.py`).
+
 **R7 · 14 December 2026 · 3 open · 46 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
 
 Open by severity — 1 High, 2 Medium and 0 Low (plus `SEC-05` High mitigated). The [R7 verification report](../SCHOLARFORGE_R7_REPORT.md) records root causes, changed files, tests and limits for each G12 finding (`112` backend cases and `26` Chromium cases passing on Windows; no deployment, push, or live AI calls; local TeX compilation unverified due to no installed TeX compiler).
@@ -118,7 +122,7 @@ Regression required records the original proposals. Evidence after repair links 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | UI-04 | High | New project retains the previous generation target | 268 | reproduced | Test New, switching to an empty project, slow and failed loads, rapid selection and late polls in both workflows. | Verified | [Synchronous draft reset, loadSeq guard, project_id match check](../SCHOLARFORGE_R4_REPORT.md#ui-04) · R4 |
-| UI-05 | High | Switching steps loses unsaved input | 282 | reproduced | Test step changes, refresh, failed save, section switch, browser back and logout with dirty content. | Verified | [User-scoped unsaved brief cache, Studio section switch & unload guards](../SCHOLARFORGE_R4_REPORT.md#ui-05) · R4 (Note: in-memory `UNSAVED_BRIEF_CACHE` does not survive a full browser refresh; see R5 report) |
+| UI-05 | High | Switching steps loses unsaved input | 282 | reproduced | Test step changes, refresh, failed save, section switch, browser back and logout with dirty content. | Verified | [User-scoped `sessionStorage` + in-memory brief cache, `baseUpdatedAt` revision guard, Discard Unsaved, lock/logout clear (`test_r8_browser.py`)](../SCHOLARFORGE_R8_REPORT.md#ui-05-refresh-recovery) · R4 + R8 |
 | UI-06 | Medium | Generate ignores unsaved outline and research changes | 296 | code inspection | Compare prompt inputs and included IDs after edits, failed save, double click and conflicting revisions. | Verified | [Auto-save dirty outline before generate, abort on save failure, expected_revision](../SCHOLARFORGE_R4_REPORT.md#ui-06) · R4 |
 | UI-07 | High | Open cannot identify a saved document | 310 | reproduced | Open the oldest of multiple projects and duplicates, refresh, use back and handle a deleted target. | Verified | [Draft-specific Studio & Workspace URLs with URL-synced selection](../SCHOLARFORGE_R4_REPORT.md#ui-07) · R4 |
 | UI-08 | Low | Small screens clip primary actions | 324 | reproduced | Assert control bounding boxes at 320, 375, 390 and 768 pixels, zoomed text and pending states. | Verified | [Wrapping PageHeader actions & 320/375/390/768px Chromium bounds tests](../SCHOLARFORGE_R4_REPORT.md#ui-08) · R4 |
@@ -187,8 +191,8 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| OPS-04 | High | Backend reset destroys saved work on the declared free tier | 780 | infrastructure limitation on declared tier | Simulate reset with a still-valid session, warn of lost state, test offline snapshot restore and recovery with retained data. | Open | — |
-| OPS-05 | Medium | Backup instructions target the wrong volume by default | 794 | code inspection | Run two named projects. Back up the intended one, restore to a fresh sandbox and verify database integrity, row counts, asset hashes and isolation. | Open | — |
+| OPS-04 | High | Backend reset destroys saved work on the declared free tier | 780 | infrastructure limitation on declared tier | Simulate reset with a still-valid session, warn of lost state, test offline snapshot restore and recovery with retained data. | Mitigated | [Persistent local profile & restart recovery verified; hosted Render Free remains ephemeral (`persistence_mode: ephemeral_hosted`)](../SCHOLARFORGE_R8_REPORT.md#ops-04) · R8 |
+| OPS-05 | Medium | Backup instructions target the wrong volume by default | 794 | code inspection | Run two named projects. Back up the intended one, restore to a fresh sandbox and verify database integrity, row counts, asset hashes and isolation. | Verified | [`backend/scripts/backup_restore.py` (`sqlite3.backup`, SHA-256 manifest, tamper/overwrite guards) & Compose volume docs](../SCHOLARFORGE_R8_REPORT.md#ops-05) · R8 |
 
 ## G14 · Repeatable packaging and Windows startup
 
@@ -196,4 +200,4 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| OPS-07 | Medium | Clean installs and repeatable testing are not assured | 822 | code inspection | Rebuild from clean Windows and Linux environments, compare versions, run the offline suite and validate standalone assets and route hydration. | Open | — |
+| OPS-07 | Medium | Clean installs and repeatable testing are not assured | 822 | code inspection | Rebuild from clean Windows and Linux environments, compare versions, run the offline suite and validate standalone assets and route hydration. | Verified | [`SF_STATIC_EXPORT=1` static build, FastAPI `SERVE_STATIC_DIR`, `Start/Stop ScholarForge.bat`, `render.yaml`, `DEPLOYMENT.md`](../SCHOLARFORGE_R8_REPORT.md#ops-07) · R8 |

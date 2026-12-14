@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     dev_auth_bypass: bool = False
     api_port: int = 8002
     build_revision: str = ""
+    serve_static_dir: str = ""
+    hosted_demo_mode: bool = False
     trusted_proxy_cidrs: str = ""
     cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
 
