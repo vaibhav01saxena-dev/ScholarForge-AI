@@ -59,7 +59,7 @@ if not exist "%STATIC_DIR%\index.html" (
 
 REM 4. Create default local .env ONLY if missing (never overwrite existing user credentials)
 if not exist "%BACKEND_ENV%" (
-    echo Creating local development backend\.env (preserving all future edits)...
+    echo Creating local development backend\.env ^(preserving all future edits^)...
     (
         echo APP_ENV=development
         echo DEV_AUTH_BYPASS=true
@@ -72,7 +72,7 @@ if not exist "%BACKEND_ENV%" (
 
 REM 5. Start FastAPI serving the static frontend and persistent local data
 echo Starting ScholarForge AI on %APP_URL%...
-start "ScholarForge AI Server" /D "%~dp0backend" cmd /c "set SERVE_STATIC_DIR=%STATIC_DIR%&& ""%VENV_PY%"" -m uvicorn app.main:app --host 127.0.0.1 --port %PORT%"
+start "ScholarForge AI Server" /D "%~dp0backend" cmd /c set "SERVE_STATIC_DIR=%STATIC_DIR%" ^&^& "%VENV_PY%" -m uvicorn app.main:app --host 127.0.0.1 --port %PORT%
 
 REM 6. Wait for readiness
 powershell -NoProfile -Command "$deadline = (Get-Date).AddSeconds(25); while ((Get-Date) -lt $deadline) { try { $r = Invoke-RestMethod -Uri '%APP_URL%/api/v1/status' -TimeoutSec 2; if ($r.ready -eq $true) { exit 0 } } catch {}; Start-Sleep -Milliseconds 500 }; exit 1"

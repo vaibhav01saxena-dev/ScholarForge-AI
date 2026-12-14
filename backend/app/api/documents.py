@@ -173,7 +173,7 @@ def rename_saved_document(
     if is_draft_job_running(workspace_type, draft_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot delete a draft while an AI operation is in progress.",
+            detail="Cannot rename a draft while an AI operation is in progress.",
         )
     with get_db() as conn:
         row = conn.execute(
@@ -322,7 +322,7 @@ def delete_saved_document(
     if is_draft_job_running(workspace_type, draft_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot delete a draft while an AI operation is in progress.",
+            detail="Cannot rename a draft while an AI operation is in progress.",
         )
     with get_db() as conn:
         row = conn.execute(
@@ -413,7 +413,7 @@ def restore_section_version(
             raise HTTPException(status_code=404, detail="Section not found.")
 
         conn.execute(
-            f"UPDATE {table} SET content_markdown = ?, updated_at = ? WHERE id = ?",
+            f"UPDATE {table} SET content_markdown = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
             (ver["content_markdown"], _now_iso(), section_id),
         )
     if cur["content_markdown"].strip():
@@ -460,9 +460,16 @@ async def refine_text_endpoint(
         finish_ai_job(attempt_id, "failed")
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except LLMTimeoutError as exc:
-        settle_tokens(res_id, None, conservative_fallback=400)
+        settle_tokens(res_id, None, conservative_fallback=600)
         finish_ai_job(attempt_id, "failed")
         raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except (LLMTruncatedError, LLMContentFilterError) as exc:
+        if exc.total_tokens > 0:
+            settle_tokens(res_id, exc.total_tokens)
+        else:
+            settle_tokens(res_id, None, conservative_fallback=600)
+        finish_ai_job(attempt_id, "failed")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except LLMError as exc:
         release_tokens(res_id)
         finish_ai_job(attempt_id, "failed")
@@ -590,7 +597,13 @@ async def refine_all_sections_endpoint(
             except LLMTimeoutError as exc:
                 settle_tokens(res_id, None, conservative_fallback=600)
                 failed_sections.append({"section_key": row["section_key"], "error": str(exc)})
-            except (LLMTruncatedError, LLMContentFilterError, LLMError) as exc:
+            except (LLMTruncatedError, LLMContentFilterError) as exc:
+                if exc.total_tokens > 0:
+                    settle_tokens(res_id, exc.total_tokens)
+                else:
+                    settle_tokens(res_id, None, conservative_fallback=600)
+                failed_sections.append({"section_key": row["section_key"], "error": str(exc)})
+            except LLMError as exc:
                 release_tokens(res_id)
                 failed_sections.append({"section_key": row["section_key"], "error": str(exc)})
             except Exception as exc:

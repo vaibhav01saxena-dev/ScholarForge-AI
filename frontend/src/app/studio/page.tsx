@@ -352,6 +352,11 @@ function StudioInner() {
     return (
       <div className="card mx-auto max-w-xl space-y-4 p-8 text-center">
         <Kicker>Document Review Studio</Kicker>
+        {errorMsg ? (
+          <div role="alert" className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-400">
+            {errorMsg}
+          </div>
+        ) : null}
         <h1 className="display text-[26px]">No generated document selected</h1>
         <p className="text-xs text-dim">
           Generate a Project Report or Research Paper first, then review the

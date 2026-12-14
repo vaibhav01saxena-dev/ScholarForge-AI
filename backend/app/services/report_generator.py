@@ -469,6 +469,8 @@ async def generate_single_chapter(
             provider=provider,
         )
     except LLMError as exc:
+        from app.services.llm_service import LLMContentFilterError, LLMTimeoutError, LLMTruncatedError
+
         return {
             "status": "failed",
             "content_markdown": chapter.get("content_markdown", ""),
@@ -476,8 +478,11 @@ async def generate_single_chapter(
             "placed_screenshots": placed_shots,
             "missing_flags": [],
             "error_message": str(exc),
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
+            "prompt_tokens": exc.prompt_tokens,
+            "completion_tokens": exc.completion_tokens,
+            "uncertain_usage": isinstance(
+                exc, (LLMTimeoutError, LLMTruncatedError, LLMContentFilterError)
+            ),
         }
 
     content_md = llm_res.text

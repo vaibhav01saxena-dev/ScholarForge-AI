@@ -379,9 +379,12 @@ def recover_interrupted_generations(db_path: Path | None = None) -> dict[str, in
             "UPDATE ai_jobs SET status = 'interrupted', updated_at = ? WHERE status = 'running'",
             (now,),
         )
-        conn.execute(
-            "UPDATE token_reservations SET status = 'released' WHERE status = 'reserved'",
-        )
+        abandoned_res = conn.execute(
+            "SELECT id, user_id, date_utc, reserved_tokens FROM token_reservations WHERE status = 'reserved'"
+        ).fetchall()
+        from app.services.usage_limits import settle_uncertain_reservation_rows
+
+        settle_uncertain_reservation_rows(conn, abandoned_res)
         stuck_reports = conn.execute(
             "SELECT id FROM report_drafts WHERE status = 'generating'"
         ).fetchall()

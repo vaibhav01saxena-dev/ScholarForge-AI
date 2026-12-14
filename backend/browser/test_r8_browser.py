@@ -128,3 +128,74 @@ def test_render_automatic_wakeup_recovery(site):
         expect(page.get_by_placeholder("Demo access passcode")).to_be_visible(timeout=15000)
         assert hits["n"] >= 3
         browser.close()
+
+
+def test_new04_supabase_signup_claims_invite(site):
+    """NEW-04 / SEC-02: Supabase registration validates invite, sends claim-invite once session exists, and unlocks workspace."""
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        claimed = []
+        cors_hdr = {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        }
+        page.route(
+            "**/api/v1/auth/config",
+            lambda r: r.fulfill(status=204, headers=cors_hdr)
+            if r.request.method == "OPTIONS"
+            else r.fulfill(
+                status=200,
+                headers=cors_hdr,
+                json={"mode": "supabase", "supabase_configured": True, "demo_access_enabled": False, "dev_bypass_active": False, "invite_only": True},
+            ),
+        )
+        page.route(
+            "**/api/v1/auth/validate-invite",
+            lambda r: r.fulfill(status=204, headers=cors_hdr)
+            if r.request.method == "OPTIONS"
+            else r.fulfill(status=200, headers=cors_hdr, json={"valid": True}),
+        )
+        page.route(
+            "**/api/v1/auth/claim-invite",
+            lambda r: r.fulfill(status=204, headers=cors_hdr)
+            if r.request.method == "OPTIONS"
+            else (claimed.append(r.request.post_data_json), r.fulfill(status=200, headers=cors_hdr, json={"claimed": True})),
+        )
+        page.route(
+            "http://127.0.0.1:48762/auth/v1/signup**",
+            lambda r: r.fulfill(status=204, headers=cors_hdr)
+            if r.request.method == "OPTIONS"
+            else r.fulfill(
+                status=200,
+                headers=cors_hdr,
+                json={
+                    "access_token": "sb-tok",
+                    "refresh_token": "sb-ref",
+                    "expires_in": 3600,
+                    "token_type": "bearer",
+                    "user": {"id": "sb-u1", "email": "new@example.com"},
+                },
+            ),
+        )
+        page.route(
+            "**/api/v1/auth/me",
+            lambda r: r.fulfill(status=204, headers=cors_hdr)
+            if r.request.method == "OPTIONS"
+            else r.fulfill(
+                status=200,
+                headers=cors_hdr,
+                json={"id": "sb-u1", "email": "new@example.com"},
+            ),
+        )
+        page.goto(site + "/login")
+        page.get_by_role("button", name="Register").click()
+        page.get_by_placeholder("Email address").fill("new@example.com")
+        page.get_by_placeholder("Password").fill("StrongPass123!")
+        page.get_by_placeholder("Beta invite code").fill("BETA-CODE-1")
+        page.locator("button[type='submit']").click()
+        expect(page.locator("main")).to_be_visible(timeout=8000)
+        assert len(claimed) >= 1
+        assert claimed[0]["code"] == "BETA-CODE-1"
+        browser.close()

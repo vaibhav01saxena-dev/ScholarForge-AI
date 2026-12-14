@@ -197,8 +197,16 @@ def resolve_draft_citation_slots(
             slot_num = int(k_str)
             seen_ids.add(cid)
             if cid in current_by_id:
-                entry = dict(current_by_id[cid])
+                live = current_by_id[cid]
+                snap = items_raw.get(cid)
+                # NEW-09: Frozen draft snapshot takes precedence over post-generation metadata mutations
+                entry = dict(snap) if snap else dict(live)
+                entry["has_full_text"] = bool(live.get("has_full_text"))
+                entry["full_text_excerpt"] = live.get("full_text_excerpt", "")
                 entry["resolution_status"] = "approved"
+                entry["metadata_drift"] = bool(
+                    snap and (snap.get("title") != live.get("title") or snap.get("year") != live.get("year"))
+                )
                 entry["slot"] = slot_num
                 slot_to_entry[slot_num] = entry
             else:
@@ -648,6 +656,8 @@ async def generate_single_paper_section(
             provider=provider,
         )
     except LLMError as exc:
+        from app.services.llm_service import LLMContentFilterError, LLMTimeoutError, LLMTruncatedError
+
         return {
             "status": "failed",
             "content_markdown": section.get("content_markdown", ""),
@@ -655,8 +665,11 @@ async def generate_single_paper_section(
             "mermaid_chart": mermaid_chart,
             "missing_flags": [],
             "error_message": str(exc),
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
+            "prompt_tokens": exc.prompt_tokens,
+            "completion_tokens": exc.completion_tokens,
+            "uncertain_usage": isinstance(
+                exc, (LLMTimeoutError, LLMTruncatedError, LLMContentFilterError)
+            ),
         }
 
     missing_flags = [

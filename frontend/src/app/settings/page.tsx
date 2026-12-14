@@ -53,10 +53,29 @@ export default function SettingsPage() {
 
   const [usage, setUsage] = React.useState<UsageSummary | null>(null);
   const [aiStatus, setAiStatus] = React.useState<AIStatusResponse | null>(null);
+  const [loadErr, setLoadErr] = React.useState<string | null>(null);
 
   React.useEffect(() => {
-    getUsageSummary().then(setUsage).catch(() => {});
-    getAIStatus().then(setAiStatus).catch(() => {});
+    let active = true;
+    getUsageSummary()
+      .then((u) => {
+        if (!active) return;
+        setLoadErr(null);
+        setUsage(u);
+      })
+      .catch((e) => {
+        if (active) setLoadErr(e instanceof Error ? e.message : "Failed to load usage summary.");
+      });
+    getAIStatus()
+      .then((s) => {
+        if (active) setAiStatus(s);
+      })
+      .catch((e) => {
+        if (active) setLoadErr(e instanceof Error ? e.message : "Failed to load AI status.");
+      });
+    return () => {
+      active = false;
+    };
   }, [user]);
 
   return (
@@ -64,6 +83,7 @@ export default function SettingsPage() {
       <section className="pt-2">
         <Kicker>Studio preferences · appearance lives here exclusively</Kicker>
         <h1 className="display mt-3 text-[clamp(28px,3.4vw,42px)]">Settings</h1>
+        {loadErr ? <p role="alert" className="mt-2 text-xs text-destructive">{loadErr}</p> : null}
       </section>
 
       <Tabs

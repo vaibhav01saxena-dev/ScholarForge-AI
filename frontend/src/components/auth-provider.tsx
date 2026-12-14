@@ -6,7 +6,7 @@ import type { Session } from "@supabase/supabase-js";
 import { getSupabaseClient } from "@/lib/supabase/client";
 import { AuthError, readDemo, saveDemo, setAccess } from "@/lib/auth-session";
 import {
-  createDemoSession, getAuthConfig, logoutDemo, validateInviteCode, verifySession,
+  claimInvite, createDemoSession, getAuthConfig, logoutDemo, validateInviteCode, verifySession,
   type AuthConfigResponse,
 } from "@/lib/api";
 import { connect, disconnect, serviceState, serviceText, subscribeService, waitForService } from "@/lib/connection";
@@ -64,6 +64,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const accept = React.useCallback(async (epoch: number, mode: Mode, token?: string) => {
     try {
+      if (mode === "supabase" && token) {
+        let pendingInvite = "";
+        try {
+          pendingInvite = window.sessionStorage.getItem("sf-pending-invite") || "";
+        } catch {
+          pendingInvite = "";
+        }
+        if (pendingInvite) {
+          try {
+            await claimInvite(pendingInvite, token);
+            try {
+              window.sessionStorage.removeItem("sf-pending-invite");
+            } catch {
+              // ignore storage errors
+            }
+          } catch {
+            // Fall through to verifySession so 403 surfaces cleanly if invite is invalid
+          }
+        }
+      }
       const user = await verifySession(token);
       if (epoch !== version.current) return;
       if (!user.id) throw new AuthError(0);
@@ -209,8 +229,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signUp = async (email: string, password: string, invite: string) => {
     await validateInviteCode(invite);
+    const trimmedInvite = invite.trim();
+    try {
+      window.sessionStorage.setItem("sf-pending-invite", trimmedInvite);
+    } catch {
+      // ignore storage errors
+    }
     const result = await getSupabaseClient()?.auth.signUp({ email, password });
     if (!result || result.error) throw new Error("Unable to register. Check your details.");
+    const token = result.data?.session?.access_token;
+    if (token && trimmedInvite) {
+      await claimInvite(trimmedInvite, token);
+      try {
+        window.sessionStorage.removeItem("sf-pending-invite");
+      } catch {
+        // ignore storage errors
+      }
+    }
   };
 
   const signOut = async () => {

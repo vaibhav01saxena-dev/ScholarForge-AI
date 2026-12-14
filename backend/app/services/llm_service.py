@@ -36,6 +36,19 @@ def _set_cooldown(provider: str, retry_after_header: str | None) -> None:
 class LLMError(Exception):
     """Base exception for LLM provider failures."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        total_tokens: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+        self.total_tokens = total_tokens or (prompt_tokens + completion_tokens)
+
 
 class LLMConfigurationError(LLMError):
     """Raised when no API key is configured for the selected provider."""
@@ -200,18 +213,32 @@ async def _call_gemini(
     if not isinstance(data, dict):
         raise LLMProviderError("Gemini returned an unexpected payload.")
 
+    usage = data.get("usageMetadata") or {}
+    prompt_tok = int(usage.get("promptTokenCount") or 0)
+    comp_tok = int(usage.get("candidatesTokenCount") or 0)
+    total_tok = int(usage.get("totalTokenCount") or (prompt_tok + comp_tok))
     candidates = data.get("candidates") or []
     cand = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
     finish_reason = str(cand.get("finishReason") or "STOP").upper()
     if finish_reason in {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}:
-        raise LLMContentFilterError(f"Gemini blocked output ({finish_reason}).")
+        raise LLMContentFilterError(
+            f"Gemini blocked output ({finish_reason}).",
+            prompt_tokens=prompt_tok,
+            completion_tokens=comp_tok,
+            total_tokens=total_tok,
+        )
     parts = ((cand.get("content") or {}).get("parts") or []) if cand else []
     text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
     if not text:
         raise LLMProviderError("Gemini returned an empty response.")
     truncated = finish_reason == "MAX_TOKENS"
     if truncated and not allow_truncated:
-        raise LLMTruncatedError("Gemini response was truncated at the output token limit.")
+        raise LLMTruncatedError(
+            "Gemini response was truncated at the output token limit.",
+            prompt_tokens=prompt_tok,
+            completion_tokens=comp_tok,
+            total_tokens=total_tok,
+        )
 
     usage = data.get("usageMetadata") or {}
     prompt_tok = int(usage.get("promptTokenCount") or 0)
@@ -282,17 +309,31 @@ async def _call_openai(
     if not isinstance(data, dict):
         raise LLMProviderError("OpenAI returned an unexpected payload.")
 
+    usage = data.get("usage") or {}
+    prompt_tok = int(usage.get("prompt_tokens") or 0)
+    comp_tok = int(usage.get("completion_tokens") or 0)
+    total_tok = int(usage.get("total_tokens") or (prompt_tok + comp_tok))
     choices = data.get("choices") or []
     choice0 = choices[0] if choices and isinstance(choices[0], dict) else {}
     finish_reason = str(choice0.get("finish_reason") or "stop").lower()
     if finish_reason == "content_filter":
-        raise LLMContentFilterError("OpenAI blocked output due to content filter.")
+        raise LLMContentFilterError(
+            "OpenAI blocked output due to content filter.",
+            prompt_tokens=prompt_tok,
+            completion_tokens=comp_tok,
+            total_tokens=total_tok,
+        )
     text = str(((choice0.get("message") or {}).get("content")) or "").strip() if choice0 else ""
     if not text:
         raise LLMProviderError("OpenAI returned an empty response.")
     truncated = finish_reason == "length"
     if truncated and not allow_truncated:
-        raise LLMTruncatedError("OpenAI response was truncated at the output token limit.")
+        raise LLMTruncatedError(
+            "OpenAI response was truncated at the output token limit.",
+            prompt_tokens=prompt_tok,
+            completion_tokens=comp_tok,
+            total_tokens=total_tok,
+        )
 
     usage = data.get("usage") or {}
     prompt_tok = int(usage.get("prompt_tokens") or 0)

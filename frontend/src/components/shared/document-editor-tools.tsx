@@ -380,6 +380,12 @@ export function DocumentEditorTools({
               </Button>
             </div>
           </div>
+          {refineResult.safe_to_apply === false && refineResult.invariant_warnings?.length ? (
+            <div className="rounded-sm border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-800 dark:text-amber-300">
+              <strong>Protected-fact warning:</strong>{" "}
+              {refineResult.invariant_warnings.join(" ")}
+            </div>
+          ) : null}
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div className="rounded-sm border border-border bg-muted/30 p-2">
               <p className="mb-1 font-mono text-[10px] uppercase text-muted-foreground">

@@ -31,15 +31,38 @@ def _ensure_usage_row(conn, user_id: str, date_utc: str) -> dict:
     return dict(row)
 
 
+def settle_uncertain_reservation_rows(conn, rows) -> None:
+    """Conservatively settle abandoned/expired token reservations instead of zeroing budgets (NEW-05)."""
+    for row in rows:
+        settled = min(int(row["reserved_tokens"]), 600)
+        if settled > 0:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO usage_daily (user_id, date_utc, generations_count, tokens_used, uploads_count)
+                VALUES (?, ?, 0, 0, 0)
+                """,
+                (row["user_id"], row["date_utc"]),
+            )
+            conn.execute(
+                "UPDATE usage_daily SET tokens_used = tokens_used + ? WHERE user_id = ? AND date_utc = ?",
+                (settled, row["user_id"], row["date_utc"]),
+            )
+        conn.execute(
+            "UPDATE token_reservations SET status = 'settled', settled_tokens = ? WHERE id = ?",
+            (settled, row["id"]),
+        )
+
+
 def _expire_stale_leases(conn, now_epoch: int, now_iso: str) -> None:
     conn.execute(
         "UPDATE ai_jobs SET status = 'interrupted', updated_at = ? WHERE status = 'running' AND lease_expires_at <= ?",
         (now_iso, now_epoch),
     )
-    conn.execute(
-        "UPDATE token_reservations SET status = 'released' WHERE status = 'reserved' AND expires_at <= ?",
+    expired_res = conn.execute(
+        "SELECT id, user_id, date_utc, reserved_tokens FROM token_reservations WHERE status = 'reserved' AND expires_at <= ?",
         (now_epoch,),
-    )
+    ).fetchall()
+    settle_uncertain_reservation_rows(conn, expired_res)
 
 
 def count_active_jobs(user_id: str) -> int:

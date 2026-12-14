@@ -862,6 +862,8 @@ export interface RefineTextResponse {
   model: string;
   prompt_tokens: number;
   completion_tokens: number;
+  safe_to_apply?: boolean;
+  invariant_warnings?: string[];
 }
 
 export interface QualityCheckResponse {
@@ -977,6 +979,8 @@ export interface RefineAllResponse {
   status?: string;
   prompt_tokens: number;
   completion_tokens: number;
+  safe_to_apply?: boolean;
+  invariant_warnings?: string[];
 }
 
 export function refineFullDocument(

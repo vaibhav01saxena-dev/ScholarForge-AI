@@ -232,10 +232,11 @@ def test_job06_cancel_skips_refinement_and_startup_recovery(client: TestClient, 
     recover_interrupted_generations()
     with get_db() as conn:
         job_row = conn.execute("SELECT status FROM ai_jobs WHERE attempt_id = ?", (att,)).fetchone()
-        tok_row = conn.execute("SELECT status FROM token_reservations WHERE id = ?", (tok_res,)).fetchone()
+        tok_row = conn.execute("SELECT status, settled_tokens FROM token_reservations WHERE id = ?", (tok_res,)).fetchone()
         draft_row = conn.execute("SELECT status FROM report_drafts WHERE id = ?", (draft_id,)).fetchone()
     assert job_row["status"] == "interrupted"
-    assert tok_row["status"] == "released"
+    assert tok_row["status"] == "settled"
+    assert tok_row["settled_tokens"] == 500
     assert draft_row["status"] in {"interrupted", "partial_failure"}
 
     # Verify drain_active_ai_tasks cancels active asyncio task

@@ -187,12 +187,17 @@ export default function ResearchPaperPage() {
       try {
         const updated = await getPaperDraft(draftId);
         if (cancelled) return;
-        setDraft(updated);
         const curSectionId = activeSectionIdRef.current;
-        if (curSectionId) {
-          const sec = updated.sections.find((s) => s.id === curSectionId);
-          if (sec) setSectionMarkdown(sec.content_markdown);
-        }
+        setDraft((prevDraft) => {
+          if (curSectionId) {
+            const sec = updated.sections.find((s) => s.id === curSectionId);
+            if (sec) {
+              const prevSaved = prevDraft?.sections.find((s) => s.id === curSectionId)?.content_markdown ?? "";
+              setSectionMarkdown((prevMd) => (prevMd === prevSaved ? sec.content_markdown : prevMd));
+            }
+          }
+          return updated;
+        });
         if (updated.status === "generating" && !cancelled) {
           timerId = window.setTimeout(poll, 1500);
         }
@@ -442,7 +447,8 @@ export default function ResearchPaperPage() {
       const updated = await updatePaperSection(
         draft.id,
         activeSection.id,
-        sectionMarkdown
+        sectionMarkdown,
+        activeSection.revision
       );
       syncDraftState(updated);
       setStatusMsg(`Saved edits to "${activeSection.title}".`);
@@ -961,7 +967,10 @@ export default function ResearchPaperPage() {
                               {targetSec ? (
                                 <button
                                   type="button"
-                                  onClick={() => setActiveSectionId(targetSec.id)}
+                                  onClick={() => {
+                                    setActiveSectionId(targetSec.id);
+                                    setSectionMarkdown(targetSec.content_markdown);
+                                  }}
                                   className="font-medium text-primary hover:underline"
                                 >
                                   {iss.section_title || targetSec.title}

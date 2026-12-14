@@ -223,7 +223,11 @@ async def _run_paper_loop(
 
             pt = int(result.get("prompt_tokens", 0) or 0)
             ct = int(result.get("completion_tokens", 0) or 0)
-            if result["status"] == "failed" and (pt + ct) == 0:
+            if (pt + ct) > 0:
+                settle_tokens(tok_res_id, pt + ct)
+            elif result.get("uncertain_usage"):
+                settle_tokens(tok_res_id, None, conservative_fallback=600)
+            elif result["status"] == "failed":
                 release_tokens(tok_res_id)
             else:
                 settle_tokens(tok_res_id, pt + ct)
@@ -464,8 +468,8 @@ def update_paper_outline(
                     id, draft_id, order_index, section_key, title, include_in_paper,
                     status, content_markdown, data_table_markdown, mermaid_chart,
                     missing_flags_json, error_message, prompt_tokens, completion_tokens,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    revision, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sec_id,
@@ -482,6 +486,7 @@ def update_paper_outline(
                     old["error_message"] if old else "",
                     old["prompt_tokens"] if old else 0,
                     old["completion_tokens"] if old else 0,
+                    int(old["revision"]) if old and "revision" in old.keys() else 1,
                     now,
                 ),
             )
@@ -682,7 +687,11 @@ async def regenerate_paper_section(
 
         pt = int(result.get("prompt_tokens", 0) or 0)
         ct = int(result.get("completion_tokens", 0) or 0)
-        if result["status"] == "failed" and (pt + ct) == 0:
+        if (pt + ct) > 0:
+            settle_tokens(tok_res_id, pt + ct)
+        elif result.get("uncertain_usage"):
+            settle_tokens(tok_res_id, None, conservative_fallback=600)
+        elif result["status"] == "failed":
             release_tokens(tok_res_id)
         else:
             settle_tokens(tok_res_id, pt + ct)

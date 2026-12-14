@@ -176,12 +176,17 @@ export default function ProjectReportPage() {
       try {
         const updated = await getReportDraft(draftId);
         if (cancelled) return;
-        setDraft(updated);
         const curChapterId = activeChapterIdRef.current;
-        if (curChapterId) {
-          const ch = updated.chapters.find((c) => c.id === curChapterId);
-          if (ch) setChapterMarkdown(ch.content_markdown);
-        }
+        setDraft((prevDraft) => {
+          if (curChapterId) {
+            const ch = updated.chapters.find((c) => c.id === curChapterId);
+            if (ch) {
+              const prevSaved = prevDraft?.chapters.find((c) => c.id === curChapterId)?.content_markdown ?? "";
+              setChapterMarkdown((prevMd) => (prevMd === prevSaved ? ch.content_markdown : prevMd));
+            }
+          }
+          return updated;
+        });
         if (updated.status === "generating" && !cancelled) {
           timerId = window.setTimeout(poll, 1500);
         }
@@ -423,7 +428,8 @@ export default function ProjectReportPage() {
       const updated = await updateReportChapter(
         draft.id,
         activeChapter.id,
-        chapterMarkdown
+        chapterMarkdown,
+        activeChapter.revision
       );
       syncDraftState(updated);
       setStatusMsg(`Saved edits to "${activeChapter.title}".`);
@@ -594,8 +600,9 @@ export default function ProjectReportPage() {
             </div>
             <ProjectBriefPanel
               workspaceType="project_report"
+              selectedProjectId={activeProjectId}
               reportTemplate={template}
-              onActiveProjectChange={setActiveProjectId}
+              onActiveProjectChange={handleActiveProjectChange}
               onBriefStatusChange={handleBriefStatusChange}
               onSyncTopMeta={handleSyncTopMeta}
             />

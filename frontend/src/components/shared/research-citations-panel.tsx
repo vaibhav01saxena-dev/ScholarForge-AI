@@ -56,7 +56,9 @@ export function ResearchCitationsPanel({ projectId }: { projectId: string | null
       .then((rows) => {
         if (active) setSaved(rows);
       })
-      .catch(() => {});
+      .catch((err) => {
+        if (active) setErrorMsg(err instanceof Error ? err.message : "Failed to load saved citations.");
+      });
     return () => {
       active = false;
     };

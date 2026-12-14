@@ -143,33 +143,43 @@ async def analyze_github_url(
     payload: RepoAnalyzeUrlRequest,
     user: AuthUser = Depends(get_current_user),
 ) -> RepoAnalysisResponse:
-    check_and_consume_upload_quota(user.id)
     ensure_storage_dirs()
     _verify_project(payload.project_id, payload.workspace_type, user.id)
+    check_and_consume_upload_quota(user.id)
 
-    with tempfile.TemporaryDirectory(dir=settings.uploads_dir / "repositories") as tmp_dir:
-        tmp_path = Path(tmp_dir)
-        zip_path = tmp_path / "repo.zip"
-        extract_dir = tmp_path / "extracted"
+    async with acquire_heavy_slot(user.id, "repository analysis"):
+        with tempfile.TemporaryDirectory(dir=settings.uploads_dir / "repositories") as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            zip_path = tmp_path / "repo.zip"
+            extract_dir = tmp_path / "extracted"
 
-        try:
-            owner, repo = await download_github_zip(
-                payload.repo_url, zip_path, payload.authorized
-            )
-            scanned, skipped = safe_extract_zip(zip_path, extract_dir)
-            result = analyze_extracted_repo(
-                extract_dir=extract_dir,
-                source_type="github_url",
-                source_label=f"github.com/{owner}/{repo}",
-                files_scanned=scanned,
-                files_skipped=skipped,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(
-                status_code=500, detail=f"Repository analysis failed: {exc}"
-            ) from exc
+            try:
+                owner, repo = await download_github_zip(
+                    payload.repo_url, zip_path, payload.authorized
+                )
+
+                def _extract_and_analyze():
+                    scanned, skipped = safe_extract_zip(zip_path, extract_dir)
+                    return analyze_extracted_repo(
+                        extract_dir=extract_dir,
+                        source_type="github_url",
+                        source_label=f"github.com/{owner}/{repo}",
+                        files_scanned=scanned,
+                        files_skipped=skipped,
+                    )
+
+                result = await asyncio.wait_for(
+                    anyio.to_thread.run_sync(_extract_and_analyze),
+                    timeout=settings.heavy_operation_timeout_seconds,
+                )
+            except TimeoutError as exc:
+                raise HTTPException(status_code=504, detail="Repository analysis timed out.") from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500, detail=f"Repository analysis failed: {exc}"
+                ) from exc
 
     return _store_analysis(user.id, payload.workspace_type, payload.project_id, result)
 

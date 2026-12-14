@@ -70,7 +70,9 @@ _NUMERIC_UNIT_RE = re.compile(
     r"(?<!\w)\d+(?:\.\d+)?%?(?:\s*(?:ms|s|sec|min|hr|kb|mb|gb|tb|hz|khz|mhz|ghz|fps|px|em|rem|pt|mm|cm|kg|g|mg|samples?|epochs?|layers?|params?|users?|rows?))?(?!\w)",
     re.IGNORECASE,
 )
-_EQUATION_RE = re.compile(r"\$\$.*?\$\$|\$[^$\n]+?\$", re.DOTALL)
+_EQUATION_RE = re.compile(
+    r"\$\$.*?\$\$|\$[^$\n]+?\$|\\\(.*?\\\)|\\\[.*?\\\]", re.DOTALL
+)
 _CIT_TOKEN_RE = re.compile(
     r"\[(?:SRC:)?cit_[A-Za-z0-9_]+\]|\[\d+(?:\s*[-,]\s*\d+)*\]|\([A-Z][A-Za-z'-]+(?:\s+(?:&|and)\s+[A-Z][A-Za-z'-]+|\s+et\s+al\.)?,\s*(?:\d{4}|n\.d\.)\)"
 )
@@ -88,20 +90,20 @@ def verify_factual_invariants(original: str, revised: str) -> tuple[bool, list[s
     if revised.count("[REVIEW REQUIRED") != original.count("[REVIEW REQUIRED"):
         warnings.append("Review-required marker count changed during refinement.")
 
-    orig_nums = sorted(re.sub(r"\s+", "", m.lower()) for m in _NUMERIC_UNIT_RE.findall(original))
-    rev_nums = sorted(re.sub(r"\s+", "", m.lower()) for m in _NUMERIC_UNIT_RE.findall(revised))
+    orig_nums = [re.sub(r"\s+", "", m.lower()) for m in _NUMERIC_UNIT_RE.findall(original)]
+    rev_nums = [re.sub(r"\s+", "", m.lower()) for m in _NUMERIC_UNIT_RE.findall(revised)]
     if orig_nums != rev_nums:
-        warnings.append("Numeric values, percentages, or units changed during refinement.")
+        warnings.append("Numeric values, percentages, or units changed or reordered during refinement.")
 
     orig_eq = [re.sub(r"\s+", " ", m.strip()) for m in _EQUATION_RE.findall(original)]
     rev_eq = [re.sub(r"\s+", " ", m.strip()) for m in _EQUATION_RE.findall(revised)]
     if orig_eq != rev_eq:
         warnings.append("Mathematical equations changed during refinement.")
 
-    orig_cit = sorted(re.sub(r"\s+", "", m) for m in _CIT_TOKEN_RE.findall(original))
-    rev_cit = sorted(re.sub(r"\s+", "", m) for m in _CIT_TOKEN_RE.findall(revised))
+    orig_cit = [re.sub(r"\s+", "", m) for m in _CIT_TOKEN_RE.findall(original)]
+    rev_cit = [re.sub(r"\s+", "", m) for m in _CIT_TOKEN_RE.findall(revised)]
     if orig_cit != rev_cit:
-        warnings.append("Citation markers changed during refinement.")
+        warnings.append("Citation markers changed or reordered during refinement.")
 
     orig_fig = sorted(re.sub(r"\s+", " ", m.lower()) for m in _FIG_TABLE_RE.findall(original))
     rev_fig = sorted(re.sub(r"\s+", " ", m.lower()) for m in _FIG_TABLE_RE.findall(revised))

@@ -866,6 +866,63 @@ def _add_markdown_to_docx(doc: Document, md_text: str) -> None:
         idx += 3
 
 
+async def _webp_to_png(raw_webp: bytes) -> bytes:
+    """Convert validated WebP bytes to canonical PNG via headless Chromium (NEW-03 / DOC-05)."""
+    b64 = base64.b64encode(raw_webp).decode("ascii")
+    html_str = (
+        '<!doctype html><html><body style="margin:0;padding:0;background:transparent;">'
+        f'<img id="w" src="data:image/webp;base64,{b64}" style="display:block;" />'
+        "</body></html>"
+    )
+    async with async_playwright() as pw:
+        browser = None
+        context = None
+        try:
+            browser = await pw.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+            )
+            context = await browser.new_context(
+                java_script_enabled=False,
+                service_workers="block",
+                accept_downloads=False,
+            )
+            page = await context.new_page()
+            await page.route(
+                "**/*",
+                lambda route: route.abort()
+                if route.request.url.startswith(("http://", "https://"))
+                else route.continue_(),
+            )
+            await page.set_content(html_str, wait_until="load")
+            loc = page.locator("#w")
+            return await loc.screenshot(type="png")
+        finally:
+            if context is not None:
+                await context.close()
+            if browser is not None:
+                await browser.close()
+
+
+async def _normalize_image_for_export(raw_img: bytes, ext: str) -> bytes | None:
+    """Normalize PNG/JPEG/WebP bytes to canonical PNG compatible with PDF, DOCX, and LaTeX."""
+    if ext in {".jpg", ".jpeg"} and raw_img.startswith(b"\xff\xd8\xff"):
+        try:
+            jdoc = fitz.open(stream=raw_img, filetype="jpeg")
+            try:
+                return jdoc[0].get_pixmap(alpha=False).tobytes("png")
+            finally:
+                jdoc.close()
+        except Exception:
+            return None
+    if ext == ".webp" or (len(raw_img) >= 12 and raw_img.startswith(b"RIFF") and raw_img[8:12] == b"WEBP"):
+        try:
+            return await _webp_to_png(raw_img)
+        except Exception:
+            return None
+    return raw_img
+
+
 async def build_export_bundle(
     workspace_type: WorkspaceType,
     draft_id: str,
@@ -1047,23 +1104,16 @@ async def build_export_bundle(
                 if shot and Path(shot["file_path"]).exists():
                     raw_img = Path(shot["file_path"]).read_bytes()
                     ext = Path(shot["file_path"]).suffix.lower() or ".png"
-                    asset_name = f"{fig['id']}{'.webp' if ext == '.webp' else '.png'}"
-                    if ext in {".jpg", ".jpeg"} and raw_img.startswith(b"\xff\xd8\xff"):
-                        try:
-                            jdoc = fitz.open(stream=raw_img, filetype="jpeg")
-                            try:
-                                raw_img = jdoc[0].get_pixmap(alpha=False).tobytes("png")
-                            finally:
-                                jdoc.close()
-                        except Exception:
-                            continue
+                    norm_img = await _normalize_image_for_export(raw_img, ext)
+                    if not norm_img:
+                        continue
                     global_fig_num += 1
                     images.append(
                         ExportImageAsset(
-                            filename=asset_name,
+                            filename=f"{fig['id']}.png",
                             caption=fig["caption"],
                             figure_label=f"Figure {global_fig_num}",
-                            png_bytes=raw_img,
+                            png_bytes=norm_img,
                         )
                     )
         elif workspace_type == "research_paper" and s_dict.get("section_key") == paper_shot_target_key:
@@ -1071,23 +1121,16 @@ async def build_export_bundle(
                 if Path(shot["file_path"]).exists():
                     raw_img = Path(shot["file_path"]).read_bytes()
                     ext = Path(shot["file_path"]).suffix.lower() or ".png"
-                    asset_name = f"{sid_key}{'.webp' if ext == '.webp' else '.png'}"
-                    if ext in {".jpg", ".jpeg"} and raw_img.startswith(b"\xff\xd8\xff"):
-                        try:
-                            jdoc = fitz.open(stream=raw_img, filetype="jpeg")
-                            try:
-                                raw_img = jdoc[0].get_pixmap(alpha=False).tobytes("png")
-                            finally:
-                                jdoc.close()
-                        except Exception:
-                            continue
+                    norm_img = await _normalize_image_for_export(raw_img, ext)
+                    if not norm_img:
+                        continue
                     global_fig_num += 1
                     images.append(
                         ExportImageAsset(
-                            filename=asset_name,
+                            filename=f"{sid_key}.png",
                             caption=shot.get("description") or shot.get("title") or "Figure",
                             figure_label=f"Figure {global_fig_num}",
-                            png_bytes=raw_img,
+                            png_bytes=norm_img,
                         )
                     )
 
@@ -1160,7 +1203,12 @@ async def build_export_bundle(
         from app.services.paper_generator import resolve_draft_citation_slots
 
         slot_to_entry, _ = resolve_draft_citation_slots(draft_id, cit_dicts)
-        id_to_cit = {str(c["id"]): c for c in cit_dicts if c.get("id")}
+        approved_entries = [
+            entry
+            for _, entry in sorted(slot_to_entry.items())
+            if entry.get("resolution_status") == "approved"
+        ]
+        id_to_cit = {str(c["id"]): c for c in approved_entries if c.get("id")}
         idx_to_id = {
             slot: str(entry["id"])
             for slot, entry in slot_to_entry.items()
@@ -1172,18 +1220,19 @@ async def build_export_bundle(
             if entry.get("resolution_status") == "withdrawn"
         }
     else:
+        approved_entries = list(cit_dicts)
         id_to_cit = {str(c["id"]): c for c in cit_dicts if c.get("id")}
         idx_to_id = {idx: str(c["id"]) for idx, c in enumerate(cit_dicts, start=1) if c.get("id")}
         withdrawn_by_slot = {}
 
-    reordered_cits = list(cit_dicts)
+    reordered_cits = list(approved_entries)
     bib_entries = [
         format_bibliography_entry(idx, c, citation_style)
-        for idx, c in enumerate(cit_dicts, start=1)
+        for idx, c in enumerate(reordered_cits, start=1)
     ]
     bibtex_entries = [
         format_bibliography_entry(idx, c, "bibtex")
-        for idx, c in enumerate(cit_dicts, start=1)
+        for idx, c in enumerate(reordered_cits, start=1)
     ]
 
     # Normalize IEEE citation numbering by first appearance while preserving stable source IDs
@@ -1534,10 +1583,10 @@ async def build_pdf_bytes(bundle: ExportBundle) -> bytes:
     pdf_doc = fitz.open(stream=pass1_bytes, filetype="pdf")
     try:
         for idx, sec in enumerate(bundle.sections, start=1):
-            needle = f"{idx}. {sec.title}"
+            needle = re.sub(r"\s+", " ", f"{idx}. {sec.title}").strip()
             seen_count = 0
             for p_idx, page in enumerate(pdf_doc, start=1):
-                page_txt = page.get_text("text") or ""
+                page_txt = re.sub(r"\s+", " ", page.get_text("text") or "")
                 hits = page_txt.count(needle)
                 if hits > 0:
                     seen_count += hits
@@ -1783,6 +1832,8 @@ def build_latex_zip_bytes(bundle: ExportBundle) -> bytes:
             "lncs": "splncs04",
         }
         bib_style = bib_style_map.get(bundle.citation_style, "IEEEtran")
+        if bundle.citation_style == "apa":
+            tex_lines.append(r"\nocite{*}")
         tex_lines.append(f"\\bibliographystyle{{{bib_style}}}")
         tex_lines.append(r"\bibliography{references}")
 

@@ -36,6 +36,7 @@ from app.schemas.models import (
     ReportOutlineUpdateRequest,
 )
 from app.services.llm_service import LLMError, get_ai_status, validate_provider_ready
+from app.services.paper_generator import summarize_section_deterministically
 from app.services.report_generator import (
     build_initial_outline,
     generate_single_chapter,
@@ -151,6 +152,7 @@ async def _run_chapter_loop(
         draft_data = _fetch_draft_response(draft_id, user_id)
         ctx = load_project_context(draft_data.project_id, user_id)
         all_ch_dicts = [c.model_dump() for c in draft_data.chapters]
+        prior_summaries: list[str] = []
 
         included_num = 0
         for ch in draft_data.chapters:
@@ -159,8 +161,15 @@ async def _run_chapter_loop(
             included_num += 1
 
             if only_failed and ch.status not in {"failed", "cancelled"}:
+                if ch.status == "completed" and ch.content_markdown.strip():
+                    s_txt = summarize_section_deterministically(ch.title, ch.content_markdown)
+                    if s_txt:
+                        prior_summaries.append(s_txt)
                 continue
             if not only_failed and ch.status == "completed" and ch.content_markdown.strip():
+                s_txt = summarize_section_deterministically(ch.title, ch.content_markdown)
+                if s_txt:
+                    prior_summaries.append(s_txt)
                 continue
 
             if is_draft_cancelled("project_report", draft_id):
@@ -201,6 +210,7 @@ async def _run_chapter_loop(
                     content_length=draft_data.content_length,
                     writing_sample=draft_data.writing_sample,
                     provider=provider,
+                    prior_summaries=prior_summaries,
                 )
             except Exception as exc:
                 release_tokens(tok_res_id)
@@ -214,10 +224,18 @@ async def _run_chapter_loop(
 
             pt = int(result.get("prompt_tokens", 0) or 0)
             ct = int(result.get("completion_tokens", 0) or 0)
-            if result["status"] == "failed" and (pt + ct) == 0:
+            if (pt + ct) > 0:
+                settle_tokens(tok_res_id, pt + ct)
+            elif result.get("uncertain_usage"):
+                settle_tokens(tok_res_id, None, conservative_fallback=600)
+            elif result["status"] == "failed":
                 release_tokens(tok_res_id)
             else:
                 settle_tokens(tok_res_id, pt + ct)
+            if result["status"] != "failed" and (result.get("content_markdown") or "").strip():
+                s_txt = summarize_section_deterministically(ch.title, result["content_markdown"])
+                if s_txt:
+                    prior_summaries.append(s_txt)
 
             if (
                 result["status"] != "failed"
@@ -447,8 +465,8 @@ def update_report_outline(
                     id, draft_id, order_index, section_key, title, include_in_report,
                     status, content_markdown, mermaid_diagram, placed_screenshots_json,
                     missing_flags_json, error_message, prompt_tokens, completion_tokens,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    revision, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ch_id,
@@ -465,6 +483,7 @@ def update_report_outline(
                     old["error_message"] if old else "",
                     old["prompt_tokens"] if old else 0,
                     old["completion_tokens"] if old else 0,
+                    int(old["revision"]) if old and "revision" in old.keys() else 1,
                     now,
                 ),
             )
@@ -654,7 +673,11 @@ async def regenerate_single_chapter(
 
         pt = int(result.get("prompt_tokens", 0) or 0)
         ct = int(result.get("completion_tokens", 0) or 0)
-        if result["status"] == "failed" and (pt + ct) == 0:
+        if (pt + ct) > 0:
+            settle_tokens(tok_res_id, pt + ct)
+        elif result.get("uncertain_usage"):
+            settle_tokens(tok_res_id, None, conservative_fallback=600)
+        elif result["status"] == "failed":
             release_tokens(tok_res_id)
         else:
             settle_tokens(tok_res_id, pt + ct)

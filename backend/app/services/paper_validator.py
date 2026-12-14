@@ -173,12 +173,16 @@ async def validate_paper_manuscript(
     used_cit_nums: set[int] = set()
     used_cit_ids: set[str] = set()
     approved_author_years: set[tuple[str, str]] = set()
+    approved_bib_keys: dict[str, str] = {}
     for c in ctx.approved_citations:
+        if c.get("citation_key"):
+            approved_bib_keys[str(c["citation_key"]).strip()] = str(c.get("id") or "")
         authors = json.loads(c["authors_json"]) if isinstance(c.get("authors_json"), str) else c.get("authors", [])
         yr = str(c.get("year") or "n.d.")
         if authors:
-            last = authors[0].split()[-1].lower()
-            approved_author_years.add((last, yr))
+            parts = authors[0].strip().split()
+            for idx_p in range(len(parts)):
+                approved_author_years.add((" ".join(parts[idx_p:]).lower(), yr))
     supplied_nums = {f"{v:g}" for v in shared.supplied_metrics.values()}
     metric_values_seen: dict[str, set[str]] = {}
     all_prose_chunks: list[str] = []
@@ -322,9 +326,10 @@ async def validate_paper_manuscript(
 
         if draft.citation_style == "apa":
             for am in AUTHOR_YEAR_RE.finditer(text):
-                author_tok = am.group(1).split()[0].rstrip(",").lower()
+                raw_auth = am.group(1).strip()
+                norm_auth = re.sub(r"\s+(?:et\s+al\.|(?:&|and)\s+.*)$", "", raw_auth, flags=re.IGNORECASE).strip().lower()
                 yr_tok = am.group(2)
-                if (author_tok, yr_tok) not in approved_author_years:
+                if (norm_auth, yr_tok) not in approved_author_years:
                     issues.append(
                         ValidationIssue(
                             severity="error",
@@ -335,6 +340,32 @@ async def validate_paper_manuscript(
                             suggestion="Ensure the cited author and year match an approved source.",
                         )
                     )
+                else:
+                    for slot, entry in slot_to_entry.items():
+                        e_auths = json.loads(entry["authors_json"]) if isinstance(entry.get("authors_json"), str) else entry.get("authors", [])
+                        e_yr = str(entry.get("year") or "n.d.")
+                        if e_auths and e_yr == yr_tok:
+                            e_parts = e_auths[0].strip().split()
+                            if any(" ".join(e_parts[idx_p:]).lower() == norm_auth for idx_p in range(len(e_parts))):
+                                used_cit_nums.add(slot)
+                                used_cit_ids.add(str(entry.get("id", "")))
+
+        if draft.citation_style == "bibtex":
+            for bm in re.finditer(r"\[@([A-Za-z0-9_:-]+)\]", text):
+                bkey = bm.group(1)
+                if bkey not in approved_bib_keys:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            category="invalid_citation",
+                            section_key=sec.section_key,
+                            section_title=sec.title,
+                            message=f"BibTeX citation [@{bkey}] does not match any approved citation key.",
+                            suggestion="Use a valid citation key from your approved bibliography.",
+                        )
+                    )
+                else:
+                    used_cit_ids.add(approved_bib_keys[bkey])
 
         # 5. Cross-section and figure reference checks
         for fm in re.finditer(r"\bFigure\s+(\d+)", text, re.IGNORECASE):
@@ -385,7 +416,8 @@ async def validate_paper_manuscript(
         # 7. Heuristic: claims exceeding metadata-only access
         for om in METADATA_OVERCLAIM_RE.finditer(text):
             c_idx = int(om.group(1))
-            if 1 <= c_idx <= max_cit and not ctx.approved_citations[c_idx - 1].get("has_full_text"):
+            entry = slot_to_entry.get(c_idx)
+            if entry and not entry.get("has_full_text"):
                 issues.append(
                     ValidationIssue(
                         severity="heuristic",

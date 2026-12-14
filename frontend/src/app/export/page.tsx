@@ -10,16 +10,22 @@ export default function ExportPage() {
   const [docs, setDocs] = React.useState<SavedDocumentSummary[]>([]);
   const [selectedId, setSelectedId] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
+  const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     let active = true;
     listSavedDocuments()
       .then((rows) => {
         if (!active) return;
+        setErrorMsg(null);
         setDocs(rows);
         if (rows.length > 0) setSelectedId(rows[0].draft_id);
       })
-      .catch(() => {})
+      .catch((err) => {
+        if (active) {
+          setErrorMsg(err instanceof Error ? err.message : "Failed to load saved documents.");
+        }
+      })
       .finally(() => {
         if (active) setLoading(false);
       });
@@ -33,6 +39,11 @@ export default function ExportPage() {
   return (
     <div className="mx-auto max-w-[960px] space-y-6 pb-16">
       <section className="pt-2">
+        {errorMsg ? (
+          <div role="alert" className="mb-3 rounded-md border border-destructive/40 bg-destructive/10 px-4 py-2 text-xs text-destructive">
+            {errorMsg}
+          </div>
+        ) : null}
         <Kicker>Academic Output · PDF · DOCX · LaTeX</Kicker>
         <h1 className="display mt-3 text-[clamp(28px,3.4vw,42px)]">
           Export &amp; Validation

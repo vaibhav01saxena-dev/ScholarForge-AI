@@ -82,6 +82,34 @@ async def acquire_heavy_slot(user_id: str, label: str = "operation"):
                 _USER_INFLIGHT.pop(user_id, None)
 
 
+async def run_heavy_sync(user_id: str, label: str, func, *args, timeout: float | None = None):
+    """Execute a blocking function off-loop while holding the heavy slot until the worker finishes (NEW-13)."""
+    import anyio
+
+    async with acquire_heavy_slot(user_id, label):
+        done_ev = asyncio.Event()
+        box: dict[str, object] = {}
+
+        async def _worker():
+            try:
+                box["result"] = await anyio.to_thread.run_sync(func, *args)
+            except BaseException as exc:
+                box["exc"] = exc
+            finally:
+                done_ev.set()
+
+        _ = asyncio.create_task(_worker())
+        try:
+            await asyncio.wait_for(asyncio.shield(done_ev.wait()), timeout=timeout)
+        except TimeoutError:
+            # Wait for the worker thread to finish before releasing the heavy slot
+            await done_ev.wait()
+            raise
+        if "exc" in box:
+            raise box["exc"]  # type: ignore[misc]
+        return box.get("result")
+
+
 async def read_upload_bounded(
     upload: UploadFile,
     max_bytes: int,

@@ -35,10 +35,6 @@ services:
     runtime: static
     buildCommand: cd frontend && npm ci && SF_STATIC_EXPORT=1 npm run build
     staticPublishPath: ./frontend/out
-    routes:
-      - type: rewrite
-        source: /*
-        destination: /index.html
     envVars:
       - key: NEXT_PUBLIC_API_URL
         sync: false

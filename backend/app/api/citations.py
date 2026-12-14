@@ -1,5 +1,6 @@
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
@@ -261,6 +262,7 @@ async def upload_citation_pdf(
     check_storage_quota(user.id, len(raw_bytes))
     check_and_consume_upload_quota(user.id)
 
+    old_pdf_path = str(row["pdf_path"] or "")
     dest_dir = settings.uploads_dir / "citations" / user.id
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = dest_dir / f"{citation_id}_{original_name}"
@@ -298,6 +300,13 @@ async def upload_citation_pdf(
             "UPDATE paper_citations SET has_full_text = ?, full_text_excerpt = ?, pdf_path = ?, extraction_status = ? WHERE id = ? AND user_id = ?",
             (has_full, excerpt, str(dest_path), ext_status, citation_id, user.id),
         )
+        if old_pdf_path and old_pdf_path != str(dest_path):
+            still_used = conn.execute(
+                "SELECT 1 FROM paper_citations WHERE pdf_path = ? AND id != ? LIMIT 1",
+                (old_pdf_path, citation_id),
+            ).fetchone()
+            if not still_used:
+                Path(old_pdf_path).unlink(missing_ok=True)
         updated = conn.execute(
             "SELECT * FROM paper_citations WHERE id = ? AND user_id = ?",
             (citation_id, user.id),
