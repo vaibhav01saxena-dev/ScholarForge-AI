@@ -301,7 +301,7 @@ def test_demo_token_accounting_and_global_limit(demo, monkeypatch):
     with TestClient(app) as client:
         assert client.get("/api/v1/auth/config").json() == {
             "mode": "demo", "dev_bypass_active": False, "supabase_configured": False,
-            "demo_access_enabled": True, "invite_only": settings.invite_only_signup,
+            "demo_access_enabled": True, "guest_access_enabled": False, "invite_only": settings.invite_only_signup,
         }
         one, two = headers(login(client)), headers(login(client))
         a, b = [client.get("/api/v1/auth/me", headers=h).json()["id"] for h in (one, two)]
@@ -313,3 +313,27 @@ def test_demo_token_accounting_and_global_limit(demo, monkeypatch):
         with pytest.raises(HTTPException) as denied:
             check_and_consume_generation_quota(b)
         assert denied.value.status_code == 429 and "Global" in denied.value.detail
+
+
+def test_hosted_guest_sessions_isolated_without_passcode(demo, monkeypatch):
+    monkeypatch.setattr(settings, "hosted_demo_mode", True)
+    monkeypatch.setattr(settings, "demo_access_code", "")
+    with TestClient(app) as client:
+        cfg = client.get("/api/v1/auth/config").json()
+        assert cfg["mode"] == "demo"
+        assert cfg["guest_access_enabled"] is True
+
+        g1 = client.post("/api/v1/auth/demo-session", json={"passcode": ""})
+        g2 = client.post("/api/v1/auth/demo-session", json={"passcode": ""})
+        assert g1.status_code == 200 and g2.status_code == 200
+        h1 = {"Authorization": "Bearer " + g1.json()["access_token"]}
+        h2 = {"Authorization": "Bearer " + g2.json()["access_token"]}
+        id1 = client.get("/api/v1/auth/me", headers=h1).json()["id"]
+        id2 = client.get("/api/v1/auth/me", headers=h2).json()["id"]
+        assert id1 != id2 and id1.startswith("demo-") and id2.startswith("demo-")
+
+        proj = client.post("/api/v1/projects", headers=h1, json={
+            "title": "Guest 1 Project", "workspace_type": "project_report", "description": "Isolated",
+        }).json()["id"]
+        assert client.get(f"/api/v1/projects/{proj}", headers=h1).status_code == 200
+        assert client.get(f"/api/v1/projects/{proj}", headers=h2).status_code == 404

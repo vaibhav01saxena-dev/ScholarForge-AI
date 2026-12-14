@@ -92,7 +92,8 @@ class Settings(BaseSettings):
             if env == "development" and not (external or demo or key or self.enforce_invite_allowlist):
                 return "local"
         elif env in {"development", "production"}:
-            if (demo and len(demo) <= 128 and demo != key and len(key.encode()) >= 32
+            if (((demo and len(demo) <= 128 and demo != key) or (self.hosted_demo_mode and not demo))
+                    and len(key.encode()) >= 32
                     and not external and not self.enforce_invite_allowlist):
                 return "demo"
             if (not (demo or key) and _valid_auth_origin(url.rstrip("/"))

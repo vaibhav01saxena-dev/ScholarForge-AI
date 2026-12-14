@@ -6,7 +6,7 @@ import { Kicker } from "@/components/ui";
 import { serviceState, serviceText, subscribeService } from "@/lib/connection";
 
 export function LoginPanel() {
-  const { mode: profile, status, message, retry, signIn, signUp, signOut, user } = useAuth();
+  const { mode: profile, guestAccess, status, message, retry, signIn, signUp, signOut, user } = useAuth();
   const svc = React.useSyncExternalStore(subscribeService, serviceState, () => "connecting" as const);
   const [mode, setMode] = React.useState<"signin" | "signup">("signin");
   const [email, setEmail] = React.useState("");
@@ -55,7 +55,23 @@ export function LoginPanel() {
         </div>
         {status === "offline" ? (
           <button type="button" className="btn btn-primary w-full" onClick={retry}>Try again</button>
-        ) : status === "loading" ? null : demo ? (
+        ) : status === "loading" ? null : demo && guestAccess ? (
+          <div className="space-y-3">
+            <p className="text-xs text-dim">
+              This public demonstration uses an isolated temporary guest workspace. Download your exported documents before leaving.
+            </p>
+            {err && <p role="alert" className="text-xs" style={{ color: "var(--warn)" }}>{err}</p>}
+            <button type="button" disabled={busy} className="btn btn-primary w-full" onClick={() => {
+              setErr(null);
+              setBusy(true);
+              void signIn("", "").catch((error) => {
+                setErr(error instanceof Error ? error.message : "Could not start guest session.");
+              }).finally(() => setBusy(false));
+            }}>
+              {busy ? "Starting workspace…" : "Start New Guest Session"}
+            </button>
+          </div>
+        ) : demo ? (
           <form onSubmit={handleSubmit} className="space-y-3">
             <p className="text-xs text-dim">
               Enter the demo passcode. Use this tab to resume after four hours, for up to one day.

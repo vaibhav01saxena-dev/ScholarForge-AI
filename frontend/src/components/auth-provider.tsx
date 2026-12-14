@@ -18,6 +18,7 @@ type Identity = Awaited<ReturnType<typeof verifySession>>;
 type State = {
   status: "loading" | "ready" | "locked" | "offline";
   mode?: Mode;
+  guestAccess?: boolean;
   user?: Identity;
   message?: string;
 };
@@ -48,7 +49,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return ++version.current;
   }, []);
 
-  const lock = React.useCallback((mode: Mode, message?: string) => {
+  const lock = React.useCallback((mode: Mode, message?: string, guestAccess?: boolean) => {
     begin();
     clearUnsavedBriefCache();
     if (mode === "local") {
@@ -59,10 +60,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const saved = readDemo();
       if (saved) saveDemo({ ...saved, access_token: "" });
     }
-    setState(prev => ({ status: "locked", mode, message, user: prev.mode === mode ? prev.user : undefined }));
+    setState(prev => ({
+      status: "locked",
+      mode,
+      guestAccess: guestAccess ?? prev.guestAccess,
+      message,
+      user: prev.mode === mode ? prev.user : undefined,
+    }));
   }, [begin]);
 
-  const accept = React.useCallback(async (epoch: number, mode: Mode, token?: string) => {
+  const accept = React.useCallback(async (epoch: number, mode: Mode, token?: string, guestAccess = false) => {
     try {
       if (mode === "supabase" && token) {
         let pendingInvite = "";
@@ -88,7 +95,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (epoch !== version.current) return;
       if (!user.id) throw new AuthError(0);
       const reject = () => {
-        if (epoch === version.current) lock(mode, expired);
+        if (epoch === version.current) lock(mode, expired, guestAccess);
       };
       if (mode === "demo" && token) {
         const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
@@ -96,16 +103,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         timer.current = window.setTimeout(reject, Math.max(0, payload.exp * 1000 - Date.now()));
       }
       setAccess({ token: token ?? null, rejected: reject });
-      setState({ status: "ready", user, mode });
+      setState({ status: "ready", user, mode, guestAccess });
     } catch (error) {
       if (version.current !== epoch) return;
       if (error instanceof AuthError && (error.status === 401 || error.status === 403)) {
-        lock(mode, error.status === 401 ? expired : "Your account does not have workspace access.");
+        lock(mode, error.status === 401 ? expired : "Your account does not have workspace access.", guestAccess);
       } else {
-        setState(prev => ({ ...prev, status: "offline", mode }));
+        setState(prev => ({ ...prev, status: "offline", mode, guestAccess }));
       }
     }
   }, [lock]);
+
+  const provisionGuest = React.useCallback(async (epoch: number, resumeToken?: string) => {
+    let credentials;
+    try {
+      credentials = await createDemoSession("", resumeToken);
+    } catch (error) {
+      if (epoch !== version.current) return;
+      if (resumeToken && error instanceof AuthError && error.status === 401) {
+        saveDemo(null);
+        credentials = await createDemoSession("");
+      } else {
+        throw error;
+      }
+    }
+    if (epoch !== version.current) return;
+    setMemoryOnly(!saveDemo(credentials));
+    await accept(epoch, "demo", credentials.access_token, true);
+  }, [accept]);
 
   React.useEffect(() => {
     connect(true);
@@ -135,8 +160,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           await accept(epoch, mode);
         } else if (mode === "demo" && config.demo_access_enabled) {
           const saved = readDemo();
-          if (saved?.access_token) await accept(epoch, mode, saved.access_token);
-          else lock(mode, saved ? expired : undefined);
+          const guest = Boolean(config.guest_access_enabled);
+          if (guest) {
+            if (saved?.access_token) {
+              try {
+                const user = await verifySession(saved.access_token);
+                if (epoch !== version.current) return;
+                if (user.id) {
+                  await accept(epoch, mode, saved.access_token, true);
+                  return;
+                }
+              } catch (err) {
+                if (epoch !== version.current) return;
+                if (!(err instanceof AuthError && err.status === 401)) throw err;
+              }
+            }
+            await provisionGuest(epoch, saved?.resume_token);
+          } else {
+            if (saved?.access_token) await accept(epoch, mode, saved.access_token, false);
+            else lock(mode, saved ? expired : undefined, false);
+          }
         } else if (mode === "supabase" && config.supabase_configured) {
           const cloud = getSupabaseClient();
           if (!cloud) throw new AuthError(0);
@@ -193,7 +236,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       stop?.();
       begin();
     };
-  }, [attempt, accept, begin, lock]);
+  }, [attempt, accept, begin, lock, provisionGuest]);
 
   const retry = () => {
     begin();
@@ -206,16 +249,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (state.mode === "demo") {
       const epoch = begin();
       try {
+        if (state.guestAccess) {
+          await provisionGuest(epoch, readDemo()?.resume_token);
+          return;
+        }
         const credentials = await createDemoSession(password, readDemo()?.resume_token);
         if (epoch !== version.current) return;
         setMemoryOnly(!saveDemo(credentials));
-        await accept(epoch, "demo", credentials.access_token);
+        await accept(epoch, "demo", credentials.access_token, false);
       } catch (error) {
         if (epoch !== version.current) return;
         if (error instanceof AuthError && error.status === 401) {
           saveDemo(null);
-          setState({ mode: "demo", status: "locked",
-            message: "This temporary workspace has expired or reset. Sign in to start a new workspace." });
+          setState({ mode: "demo", guestAccess: state.guestAccess, status: "locked",
+            message: "This temporary workspace has expired or reset. Start a new workspace to continue." });
           return;
         }
         if (error instanceof AuthError && error.status === 403) throw new Error("Incorrect demo passcode.");
@@ -264,7 +311,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore storage errors
     }
-    setState({ mode, status: "locked" });
+    setState({ mode, guestAccess: state.guestAccess, status: "locked" });
     try {
       if (token) await logoutDemo(token);
       if (mode === "supabase") {
@@ -283,9 +330,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   return (
     <AuthContext.Provider value={{ ...state, signIn, signUp, signOut, retry }}>
       {!ready && <LoginPanel />}
-      {ready && state.mode === "demo" && memoryOnly && (
-        <p role="alert" className="relative z-[1] text-center text-xs p-2">
-          Browser storage is blocked. Refreshing or closing this tab will end access to your work.
+      {ready && state.mode === "demo" && (memoryOnly || state.guestAccess) && (
+        <p role="alert" className="relative z-[1] text-center text-xs p-2 border-b border-[var(--border)] bg-[var(--surface-2)] text-dim">
+          {memoryOnly
+            ? "Browser storage is blocked. Refreshing or closing this tab will end access to your work."
+            : "Public guest workspace: isolated temporary storage. Export your documents before leaving."}
         </p>
       )}
       {/* Preserve the current edit buffer behind the lock only for this owner.

@@ -1042,6 +1042,7 @@ export interface AuthConfigResponse {
   dev_bypass_active: boolean;
   invite_only: boolean;
   demo_access_enabled: boolean;
+  guest_access_enabled?: boolean;
 }
 
 export function claimInvite(code: string, token: string) {

@@ -39,12 +39,13 @@ def get_auth_config(request: Request) -> dict[str, object]:
         "dev_bypass_active": mode == "local",
         "invite_only": settings.invite_required,
         "demo_access_enabled": mode == "demo",
+        "guest_access_enabled": mode == "demo" and settings.hosted_demo_mode,
     }
 
 
 @router.post("/auth/demo-session")
 def create_demo_session(payload: DemoSessionRequest, request: Request) -> dict[str, str]:
-    """Issue a short-lived HS256 JWT when a valid DEMO_ACCESS_CODE is provided."""
+    """Issue a short-lived HS256 JWT for an isolated demo/guest session."""
     expected = settings.demo_access_code.strip()
     secret = settings.demo_jwt_secret.strip()
     if auth_mode_for(request) != "demo":
@@ -52,11 +53,12 @@ def create_demo_session(payload: DemoSessionRequest, request: Request) -> dict[s
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Demo passcode access is not enabled on this server.",
         )
-    if not hmac.compare_digest(payload.passcode.strip().encode(), expected.encode()):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid demo access passcode.",
-        )
+    if not settings.hosted_demo_mode:
+        if not hmac.compare_digest(payload.passcode.strip().encode(), expected.encode()):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid demo access passcode.",
+            )
     now = int(time.time())
     # The tab must prove possession AND supply the passcode to resume.
     resume = payload.resume_token or secrets.token_urlsafe(32)
