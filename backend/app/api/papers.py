@@ -8,9 +8,23 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from app.api.documents import save_section_version
 from app.core.auth import AuthUser, get_current_user
 from app.db.database import get_db
+from app.services.job_lifecycle import (
+    ensure_retryable_units,
+    has_active_task,
+    is_draft_cancelled,
+    recompute_draft_status,
+    register_active_task,
+    unregister_active_task,
+)
+from app.services.llm_service import LLMError, validate_provider_ready
 from app.services.usage_limits import (
     check_and_consume_generation_quota,
-    record_tokens_used,
+    finish_ai_job,
+    is_draft_job_running,
+    release_tokens,
+    reserve_ai_job,
+    reserve_tokens,
+    settle_tokens,
 )
 from app.services.writing_refiner import auto_refine_section_text, needs_auto_refinement
 from app.schemas.models import (
@@ -33,8 +47,6 @@ from app.services.paper_generator import (
 from app.services.paper_validator import validate_paper_manuscript
 
 router = APIRouter(prefix="/papers", tags=["papers"])
-
-_ACTIVE_PAPER_TASKS: dict[str, asyncio.Task] = {}
 
 
 def _now_iso() -> str:
@@ -125,7 +137,10 @@ async def _run_paper_loop(
     user_id: str,
     provider: str | None,
     only_failed: bool = False,
+    attempt_id: str = "",
 ) -> None:
+    cancelled = False
+    final_status = "failed"
     try:
         draft_data = _fetch_paper_response(draft_id, user_id)
         ctx = load_paper_context(draft_data.project_id, user_id)
@@ -139,13 +154,11 @@ async def _run_paper_loop(
             keywords=draft_data.keywords,
         )
         prior_summaries: list[str] = []
-        any_failed = False
-        cancelled = False
 
         for sec in draft_data.sections:
             if not sec.include_in_paper:
                 continue
-            if (only_failed and sec.status != "failed") or (
+            if (only_failed and sec.status not in {"failed", "cancelled"}) or (
                 not only_failed and sec.status == "completed" and sec.content_markdown.strip()
             ):
                 if sec.status == "completed" and sec.content_markdown.strip():
@@ -154,65 +167,95 @@ async def _run_paper_loop(
                         prior_summaries.append(s_txt)
                 continue
 
-            with get_db() as conn:
-                flag = conn.execute(
-                    "SELECT cancel_requested FROM paper_drafts WHERE id = ?", (draft_id,)
-                ).fetchone()
-                if flag and flag["cancel_requested"]:
-                    cancelled = True
+            if is_draft_cancelled("research_paper", draft_id):
+                cancelled = True
+                with get_db() as conn:
                     conn.execute(
                         "UPDATE paper_sections SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('pending', 'generating')",
                         (_now_iso(), sec.id),
                     )
-                    continue
+                continue
+
+            with get_db() as conn:
                 conn.execute(
                     "UPDATE paper_sections SET status = 'generating', error_message = '', updated_at = ? WHERE id = ?",
                     (_now_iso(), sec.id),
                 )
 
-            result = await generate_single_paper_section(
-                section=sec.model_dump(),
-                ctx=ctx,
-                venue_format=draft_data.venue_format,
-                citation_style=draft_data.citation_style,
-                research_questions=draft_data.research_questions,
-                datasets=draft_data.datasets,
-                experimental_methodology=draft_data.experimental_methodology,
-                user_results=draft_data.user_results,
-                keywords=draft_data.keywords,
-                provider=provider,
-                shared_ctx=shared_ctx,
-                prior_summaries=prior_summaries,
-            )
+            try:
+                tok_res_id = reserve_tokens(user_id, 1800, attempt_id=attempt_id)
+            except HTTPException as exc:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE paper_sections SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+                        (str(exc.detail), _now_iso(), sec.id),
+                    )
+                _recompute_paper_totals(draft_id)
+                continue
 
-            if result["status"] == "failed":
-                any_failed = True
+            result = None
+            try:
+                result = await generate_single_paper_section(
+                    section=sec.model_dump(),
+                    ctx=ctx,
+                    venue_format=draft_data.venue_format,
+                    citation_style=draft_data.citation_style,
+                    research_questions=draft_data.research_questions,
+                    datasets=draft_data.datasets,
+                    experimental_methodology=draft_data.experimental_methodology,
+                    user_results=draft_data.user_results,
+                    keywords=draft_data.keywords,
+                    provider=provider,
+                    shared_ctx=shared_ctx,
+                    prior_summaries=prior_summaries,
+                )
+            except Exception as exc:
+                release_tokens(tok_res_id)
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE paper_sections SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+                        (f"Unexpected generation error: {str(exc)[:240]}", _now_iso(), sec.id),
+                    )
+                _recompute_paper_totals(draft_id)
+                continue
+
+            pt = int(result.get("prompt_tokens", 0) or 0)
+            ct = int(result.get("completion_tokens", 0) or 0)
+            if result["status"] == "failed" and (pt + ct) == 0:
+                release_tokens(tok_res_id)
             else:
-                if int(result.get("prompt_tokens", 0)) > 0 and result["content_markdown"].strip():
+                settle_tokens(tok_res_id, pt + ct)
+
+            if result["status"] != "failed":
+                if (
+                    pt > 0
+                    and result["content_markdown"].strip()
+                    and not is_draft_cancelled("research_paper", draft_id)
+                ):
                     should_ref, reasons = needs_auto_refinement(result["content_markdown"])
                     if should_ref:
+                        ref_tok_id = ""
                         try:
+                            ref_tok_id = reserve_tokens(user_id, 800, attempt_id=attempt_id)
                             polished, r_pt, r_ct = await auto_refine_section_text(
                                 section_title=sec.title,
                                 content_markdown=result["content_markdown"],
                                 provider=provider,
                                 reasons=reasons,
                             )
+                            settle_tokens(ref_tok_id, int(r_pt) + int(r_ct))
                             result["content_markdown"] = polished
-                            result["prompt_tokens"] = int(result["prompt_tokens"]) + r_pt
-                            result["completion_tokens"] = int(result["completion_tokens"]) + r_ct
+                            result["prompt_tokens"] = pt + int(r_pt)
+                            result["completion_tokens"] = ct + int(r_ct)
                         except Exception:
-                            pass
+                            if ref_tok_id:
+                                release_tokens(ref_tok_id)
                 if result["content_markdown"].strip():
                     s_txt = summarize_section_deterministically(
                         sec.title, result["content_markdown"]
                     )
                     if s_txt:
                         prior_summaries.append(s_txt)
-                record_tokens_used(
-                    user_id,
-                    int(result["prompt_tokens"]) + int(result["completion_tokens"]),
-                )
 
             with get_db() as conn:
                 upd = conn.execute(
@@ -248,17 +291,27 @@ async def _run_paper_loop(
                     user_id=user_id,
                 )
             _recompute_paper_totals(draft_id)
-
-        final_status = (
-            "cancelled" if cancelled else "partial_failure" if any_failed else "completed"
-        )
+    except asyncio.CancelledError:
+        cancelled = True
         with get_db() as conn:
             conn.execute(
-                "UPDATE paper_drafts SET status = ?, cancel_requested = 0, updated_at = ? WHERE id = ?",
-                (final_status, _now_iso(), draft_id),
+                "UPDATE paper_sections SET status = 'cancelled', updated_at = ? WHERE draft_id = ? AND status = 'generating'",
+                (_now_iso(), draft_id),
+            )
+    except Exception as exc:
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE paper_sections SET status = 'failed', error_message = ?, updated_at = ? WHERE draft_id = ? AND status = 'generating'",
+                (f"Worker error: {str(exc)[:240]}", _now_iso(), draft_id),
             )
     finally:
-        _ACTIVE_PAPER_TASKS.pop(draft_id, None)
+        with get_db() as conn:
+            final_status = recompute_draft_status(
+                conn, "research_paper", draft_id, cancelled=cancelled
+            )
+        _recompute_paper_totals(draft_id)
+        finish_ai_job(attempt_id, final_status)
+        unregister_active_task(draft_id)
 
 
 @router.get("/by-project/{project_id}", response_model=PaperDraftResponse | None)
@@ -454,12 +507,18 @@ async def start_paper_generation(
             status_code=status.HTTP_409_CONFLICT,
             detail="Paper revision changed before generation started. Reload and review before continuing.",
         )
-    if draft_id in _ACTIVE_PAPER_TASKS and not _ACTIVE_PAPER_TASKS[draft_id].done():
+    if has_active_task(draft_id) or is_draft_job_running("research_paper", draft_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Generation is already in progress for this draft.",
         )
+    provider = payload.provider if payload else None
+    try:
+        validate_provider_ready(provider)
+    except LLMError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     check_and_consume_generation_quota(user.id)
+    attempt_id = reserve_ai_job(user.id, "research_paper", draft_id, "generate")
 
     overwrite = bool(payload.overwrite_existing) if payload else False
     for sec in current.sections:
@@ -489,11 +548,16 @@ async def start_paper_generation(
                 (draft_id,),
             )
 
-    provider = payload.provider if payload else None
     task = asyncio.create_task(
-        _run_paper_loop(draft_id, user_id=user.id, provider=provider, only_failed=False)
+        _run_paper_loop(
+            draft_id,
+            user_id=user.id,
+            provider=provider,
+            only_failed=False,
+            attempt_id=attempt_id,
+        )
     )
-    _ACTIVE_PAPER_TASKS[draft_id] = task
+    register_active_task(draft_id, task)
     return _fetch_paper_response(draft_id, user.id)
 
 
@@ -517,10 +581,17 @@ async def retry_failed_paper_sections(
     payload: ReportGenerateRequest | None = None,
     user: AuthUser = Depends(get_current_user),
 ) -> PaperDraftResponse:
-    _fetch_paper_response(draft_id, user.id)
-    if draft_id in _ACTIVE_PAPER_TASKS and not _ACTIVE_PAPER_TASKS[draft_id].done():
+    current = _fetch_paper_response(draft_id, user.id)
+    if has_active_task(draft_id) or is_draft_job_running("research_paper", draft_id):
         raise HTTPException(status_code=409, detail="Generation is already in progress.")
+    ensure_retryable_units(current.sections, "include_in_paper")
+    provider = payload.provider if payload else None
+    try:
+        validate_provider_ready(provider)
+    except LLMError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     check_and_consume_generation_quota(user.id)
+    attempt_id = reserve_ai_job(user.id, "research_paper", draft_id, "retry")
 
     with get_db() as conn:
         conn.execute(
@@ -528,11 +599,16 @@ async def retry_failed_paper_sections(
             (_now_iso(), draft_id, user.id),
         )
 
-    provider = payload.provider if payload else None
     task = asyncio.create_task(
-        _run_paper_loop(draft_id, user_id=user.id, provider=provider, only_failed=True)
+        _run_paper_loop(
+            draft_id,
+            user_id=user.id,
+            provider=provider,
+            only_failed=True,
+            attempt_id=attempt_id,
+        )
     )
-    _ACTIVE_PAPER_TASKS[draft_id] = task
+    register_active_task(draft_id, task)
     return _fetch_paper_response(draft_id, user.id)
 
 
@@ -547,59 +623,82 @@ async def regenerate_paper_section(
     user: AuthUser = Depends(get_current_user),
 ) -> PaperDraftResponse:
     draft = _fetch_paper_response(draft_id, user.id)
-    check_and_consume_generation_quota(user.id)
-    ctx = load_paper_context(draft.project_id, user.id)
+    if has_active_task(draft_id) or is_draft_job_running("research_paper", draft_id):
+        raise HTTPException(status_code=409, detail="Generation is already in progress for this draft.")
     target = next((s for s in draft.sections if s.id == section_id), None)
     if not target:
         raise HTTPException(status_code=404, detail="Section not found in draft.")
-    if target.content_markdown.strip():
-        save_section_version(
-            "research_paper", draft_id, section_id, target.content_markdown, "Before regenerate", user_id=user.id
-        )
-
     provider = payload.provider if payload else None
-    result = await generate_single_paper_section(
-        section=target.model_dump(),
-        ctx=ctx,
-        venue_format=draft.venue_format,
-        citation_style=draft.citation_style,
-        research_questions=draft.research_questions,
-        datasets=draft.datasets,
-        experimental_methodology=draft.experimental_methodology,
-        user_results=draft.user_results,
-        keywords=draft.keywords,
-        provider=provider,
-    )
+    try:
+        validate_provider_ready(provider)
+    except LLMError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    check_and_consume_generation_quota(user.id)
+    attempt_id = reserve_ai_job(user.id, "research_paper", draft_id, "regenerate")
+    try:
+        ctx = load_paper_context(draft.project_id, user.id)
+        if target.content_markdown.strip():
+            save_section_version(
+                "research_paper", draft_id, section_id, target.content_markdown, "Before regenerate", user_id=user.id
+            )
 
-    with get_db() as conn:
-        conn.execute(
-            """
-            UPDATE paper_sections
-            SET status = ?, content_markdown = ?, data_table_markdown = ?,
-                mermaid_chart = ?, missing_flags_json = ?, error_message = ?,
-                prompt_tokens = ?, completion_tokens = ?, updated_at = ?
-            WHERE id = ? AND draft_id = ?
-            """,
-            (
-                result["status"],
-                result["content_markdown"],
-                result["data_table_markdown"],
-                result["mermaid_chart"],
-                json.dumps(result["missing_flags"]),
-                result["error_message"],
-                result["prompt_tokens"],
-                result["completion_tokens"],
-                _now_iso(),
-                section_id,
-                draft_id,
-            ),
+        tok_res_id = reserve_tokens(user.id, 1800, attempt_id=attempt_id)
+        try:
+            result = await generate_single_paper_section(
+                section=target.model_dump(),
+                ctx=ctx,
+                venue_format=draft.venue_format,
+                citation_style=draft.citation_style,
+                research_questions=draft.research_questions,
+                datasets=draft.datasets,
+                experimental_methodology=draft.experimental_methodology,
+                user_results=draft.user_results,
+                keywords=draft.keywords,
+                provider=provider,
+            )
+        except Exception:
+            release_tokens(tok_res_id)
+            raise
+
+        pt = int(result.get("prompt_tokens", 0) or 0)
+        ct = int(result.get("completion_tokens", 0) or 0)
+        if result["status"] == "failed" and (pt + ct) == 0:
+            release_tokens(tok_res_id)
+        else:
+            settle_tokens(tok_res_id, pt + ct)
+
+        with get_db() as conn:
+            conn.execute(
+                """
+                UPDATE paper_sections
+                SET status = ?, content_markdown = ?, data_table_markdown = ?,
+                    mermaid_chart = ?, missing_flags_json = ?, error_message = ?,
+                    prompt_tokens = ?, completion_tokens = ?, updated_at = ?
+                WHERE id = ? AND draft_id = ?
+                """,
+                (
+                    result["status"],
+                    result["content_markdown"],
+                    result["data_table_markdown"],
+                    result["mermaid_chart"],
+                    json.dumps(result["missing_flags"]),
+                    result["error_message"],
+                    result["prompt_tokens"],
+                    result["completion_tokens"],
+                    _now_iso(),
+                    section_id,
+                    draft_id,
+                ),
+            )
+            recompute_draft_status(conn, "research_paper", draft_id)
+        _recompute_paper_totals(draft_id)
+        finish_ai_job(
+            attempt_id, "completed" if result["status"] == "completed" else "failed"
         )
-    _recompute_paper_totals(draft_id)
-    record_tokens_used(
-        user.id,
-        int(result["prompt_tokens"]) + int(result["completion_tokens"]),
-    )
-    return _fetch_paper_response(draft_id, user.id)
+        return _fetch_paper_response(draft_id, user.id)
+    except Exception:
+        finish_ai_job(attempt_id, "failed")
+        raise
 
 
 @router.patch("/{draft_id}/sections/{section_id}", response_model=PaperDraftResponse)
@@ -647,8 +746,33 @@ async def validate_paper_endpoint(
     user: AuthUser = Depends(get_current_user),
 ) -> PaperValidationResponse:
     draft = _fetch_paper_response(draft_id, user.id)
-    if llm_review:
-        check_and_consume_generation_quota(user.id)
-    return await validate_paper_manuscript(
-        draft, user_id=user.id, llm_review=llm_review, provider=provider
-    )
+    if not llm_review:
+        return await validate_paper_manuscript(
+            draft, user_id=user.id, llm_review=False, provider=provider
+        )
+    try:
+        validate_provider_ready(provider)
+    except LLMError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    check_and_consume_generation_quota(user.id)
+    attempt_id = reserve_ai_job(user.id, "research_paper", draft_id, "validate_review")
+    tok_res_id = reserve_tokens(user.id, 600, attempt_id=attempt_id)
+    token_tracker: dict[str, int] = {"total_tokens": 0}
+    try:
+        res = await validate_paper_manuscript(
+            draft,
+            user_id=user.id,
+            llm_review=True,
+            provider=provider,
+            token_tracker=token_tracker,
+        )
+        if token_tracker["total_tokens"] > 0:
+            settle_tokens(tok_res_id, token_tracker["total_tokens"])
+        else:
+            release_tokens(tok_res_id)
+        finish_ai_job(attempt_id, "completed")
+        return res
+    except Exception:
+        release_tokens(tok_res_id)
+        finish_ai_job(attempt_id, "failed")
+        raise

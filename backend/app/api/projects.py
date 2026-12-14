@@ -9,7 +9,11 @@ from app.core.auth import AuthUser, get_current_user
 from app.core.config import settings
 from app.core.resources import read_upload_bounded
 from app.db.database import ensure_storage_dirs, get_db
-from app.services.usage_limits import check_and_consume_upload_quota, check_storage_quota
+from app.services.usage_limits import (
+    check_and_consume_upload_quota,
+    check_storage_quota,
+    is_draft_job_running,
+)
 from app.schemas.models import (
     ProjectCreateRequest,
     ProjectResponse,
@@ -240,6 +244,18 @@ def delete_project(
                 (project_id, user.id),
             ).fetchall()
         ]
+        for did in rep_ids:
+            if is_draft_job_running("project_report", did):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot delete project while a report generation job is running.",
+                )
+        for did in pap_ids:
+            if is_draft_job_running("research_paper", did):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot delete project while a research paper generation job is running.",
+                )
         cit_pdfs = [
             r["pdf_path"]
             for r in conn.execute(

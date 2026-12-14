@@ -7,6 +7,7 @@ from app.api.routes import router as api_router
 from app.core.config import settings
 from app.core.rate_limit import RateLimitMiddleware, trusted_networks
 from app.db.database import ensure_storage_dirs, init_db
+from app.services.job_lifecycle import drain_active_ai_tasks
 
 
 @asynccontextmanager
@@ -18,7 +19,10 @@ async def lifespan(_: FastAPI):
         raise RuntimeError("Configure explicit browser origins.")
     ensure_storage_dirs()
     init_db()
-    yield
+    try:
+        yield
+    finally:
+        await drain_active_ai_tasks(timeout_s=5.0)
 
 
 app = FastAPI(

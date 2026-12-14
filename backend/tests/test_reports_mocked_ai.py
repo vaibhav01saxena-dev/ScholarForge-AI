@@ -232,7 +232,7 @@ def test_rate_limit_failure_and_retry(client: TestClient, monkeypatch):
         time.sleep(0.1)
 
     assert failed_draft is not None
-    assert failed_draft["status"] == "partial_failure"
+    assert failed_draft["status"] == "failed"
     intro_ch = next(
         c for c in failed_draft["chapters"] if c["section_key"] == "introduction"
     )

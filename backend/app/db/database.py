@@ -268,6 +268,30 @@ def init_db(db_path: Path | None = None) -> None:
                 invite_code TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS ai_jobs (
+                attempt_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                workspace_type TEXT NOT NULL,
+                draft_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                status TEXT NOT NULL,
+                lease_expires_at INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS token_reservations (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                date_utc TEXT NOT NULL,
+                attempt_id TEXT NOT NULL DEFAULT '',
+                reserved_tokens INTEGER NOT NULL,
+                settled_tokens INTEGER,
+                status TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
 
@@ -333,6 +357,13 @@ def recover_interrupted_generations(db_path: Path | None = None) -> dict[str, in
     recovered_papers = 0
 
     with get_db(db_path) as conn:
+        conn.execute(
+            "UPDATE ai_jobs SET status = 'interrupted', updated_at = ? WHERE status = 'running'",
+            (now,),
+        )
+        conn.execute(
+            "UPDATE token_reservations SET status = 'released' WHERE status = 'reserved'",
+        )
         stuck_reports = conn.execute(
             "SELECT id FROM report_drafts WHERE status = 'generating'"
         ).fetchall()

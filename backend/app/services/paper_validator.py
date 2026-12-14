@@ -31,6 +31,7 @@ async def validate_paper_manuscript(
     user_id: str,
     llm_review: bool = False,
     provider: str | None = None,
+    token_tracker: dict[str, int] | None = None,
 ) -> PaperValidationResponse:
     """Run deterministic manuscript-level quality & grounding checks (optional bounded LLM review)."""
     ctx = load_paper_context(draft.project_id, user_id)
@@ -324,6 +325,8 @@ async def validate_paper_manuscript(
                     max_tokens=300,
                 )
                 llm_notes = res.text
+                if token_tracker is not None:
+                    token_tracker["total_tokens"] = int(res.total_tokens or 0)
             except LLMError as exc:
                 llm_notes = f"Optional LLM review unavailable: {exc}"
 

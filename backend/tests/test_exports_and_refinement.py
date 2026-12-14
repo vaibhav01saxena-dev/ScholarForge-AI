@@ -59,6 +59,7 @@ def test_sanitization_and_quality_checks(client: TestClient, monkeypatch):
             total_tokens=45,
         )
 
+    monkeypatch.setattr(settings, "gemini_api_key", "mock-key")
     monkeypatch.setattr("app.services.writing_refiner.generate_text", _mock_refine)
     ref_res = client.post(
         "/api/v1/refine",
@@ -584,6 +585,7 @@ def test_deterministic_writing_quality_and_auto_refinement(client, monkeypatch):
             total_tokens=50,
         )
 
+    monkeypatch.setattr(settings, "gemini_api_key", "mock-key")
     monkeypatch.setattr("app.services.writing_refiner.generate_text", _mock_refine)
     res = client.post(f"/api/v1/documents/project_report/{draft_id}/refine-all", json={})
     assert res.status_code == 200

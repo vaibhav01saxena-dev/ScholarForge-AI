@@ -8,9 +8,22 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from app.api.documents import save_section_version
 from app.core.auth import AuthUser, get_current_user
 from app.db.database import get_db
+from app.services.job_lifecycle import (
+    ensure_retryable_units,
+    has_active_task,
+    is_draft_cancelled,
+    recompute_draft_status,
+    register_active_task,
+    unregister_active_task,
+)
 from app.services.usage_limits import (
     check_and_consume_generation_quota,
-    record_tokens_used,
+    finish_ai_job,
+    is_draft_job_running,
+    release_tokens,
+    reserve_ai_job,
+    reserve_tokens,
+    settle_tokens,
 )
 from app.services.writing_refiner import auto_refine_section_text, needs_auto_refinement
 from app.schemas.models import (
@@ -22,7 +35,7 @@ from app.schemas.models import (
     ReportOutlineCreateRequest,
     ReportOutlineUpdateRequest,
 )
-from app.services.llm_service import get_ai_status
+from app.services.llm_service import LLMError, get_ai_status, validate_provider_ready
 from app.services.report_generator import (
     build_initial_outline,
     generate_single_chapter,
@@ -31,9 +44,6 @@ from app.services.report_generator import (
 )
 
 router = APIRouter(tags=["reports"])
-
-# Track active background generation tasks per draft_id
-_ACTIVE_TASKS: dict[str, asyncio.Task] = {}
 
 
 def _now_iso() -> str:
@@ -133,14 +143,14 @@ async def _run_chapter_loop(
     user_id: str,
     provider: str | None,
     only_failed: bool = False,
+    attempt_id: str = "",
 ) -> None:
+    cancelled = False
+    final_status = "failed"
     try:
         draft_data = _fetch_draft_response(draft_id, user_id)
         ctx = load_project_context(draft_data.project_id, user_id)
         all_ch_dicts = [c.model_dump() for c in draft_data.chapters]
-
-        any_failed = False
-        cancelled = False
 
         included_num = 0
         for ch in draft_data.chapters:
@@ -148,67 +158,94 @@ async def _run_chapter_loop(
                 continue
             included_num += 1
 
-            if only_failed and ch.status != "failed":
+            if only_failed and ch.status not in {"failed", "cancelled"}:
                 continue
             if not only_failed and ch.status == "completed" and ch.content_markdown.strip():
                 continue
 
-            # Check cancellation flag before each chapter
-            with get_db() as conn:
-                flag_row = conn.execute(
-                    "SELECT cancel_requested FROM report_drafts WHERE id = ?",
-                    (draft_id,),
-                ).fetchone()
-                if flag_row and flag_row["cancel_requested"]:
-                    cancelled = True
+            if is_draft_cancelled("project_report", draft_id):
+                cancelled = True
+                with get_db() as conn:
                     conn.execute(
                         "UPDATE report_chapters SET status = 'cancelled', updated_at = ? WHERE id = ? AND status IN ('pending', 'generating')",
                         (_now_iso(), ch.id),
                     )
-                    continue
+                continue
 
+            with get_db() as conn:
                 conn.execute(
                     "UPDATE report_chapters SET status = 'generating', error_message = '', updated_at = ? WHERE id = ?",
                     (_now_iso(), ch.id),
                 )
 
-            result = await generate_single_chapter(
-                chapter=ch.model_dump(),
-                chapter_num=included_num,
-                ctx=ctx,
-                all_chapters=all_ch_dicts,
-                tone=draft_data.tone,
-                target_pages=draft_data.target_pages,
-                content_length=draft_data.content_length,
-                writing_sample=draft_data.writing_sample,
-                provider=provider,
-            )
-
-            if result["status"] == "failed":
-                any_failed = True
-            else:
-                if int(result.get("prompt_tokens", 0)) > 0 and result["content_markdown"].strip():
-                    should_ref, reasons = needs_auto_refinement(
-                        result["content_markdown"], draft_data.writing_sample
+            try:
+                tok_res_id = reserve_tokens(user_id, 1800, attempt_id=attempt_id)
+            except HTTPException as exc:
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE report_chapters SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+                        (str(exc.detail), _now_iso(), ch.id),
                     )
-                    if should_ref:
-                        try:
-                            polished, r_pt, r_ct = await auto_refine_section_text(
-                                section_title=ch.title,
-                                content_markdown=result["content_markdown"],
-                                writing_sample=draft_data.writing_sample,
-                                provider=provider,
-                                reasons=reasons,
-                            )
-                            result["content_markdown"] = polished
-                            result["prompt_tokens"] = int(result["prompt_tokens"]) + r_pt
-                            result["completion_tokens"] = int(result["completion_tokens"]) + r_ct
-                        except Exception:
-                            pass
-                record_tokens_used(
-                    user_id,
-                    int(result["prompt_tokens"]) + int(result["completion_tokens"]),
+                _recompute_draft_totals(draft_id)
+                continue
+
+            result = None
+            try:
+                result = await generate_single_chapter(
+                    chapter=ch.model_dump(),
+                    chapter_num=included_num,
+                    ctx=ctx,
+                    all_chapters=all_ch_dicts,
+                    tone=draft_data.tone,
+                    target_pages=draft_data.target_pages,
+                    content_length=draft_data.content_length,
+                    writing_sample=draft_data.writing_sample,
+                    provider=provider,
                 )
+            except Exception as exc:
+                release_tokens(tok_res_id)
+                with get_db() as conn:
+                    conn.execute(
+                        "UPDATE report_chapters SET status = 'failed', error_message = ?, updated_at = ? WHERE id = ?",
+                        (f"Unexpected generation error: {str(exc)[:240]}", _now_iso(), ch.id),
+                    )
+                _recompute_draft_totals(draft_id)
+                continue
+
+            pt = int(result.get("prompt_tokens", 0) or 0)
+            ct = int(result.get("completion_tokens", 0) or 0)
+            if result["status"] == "failed" and (pt + ct) == 0:
+                release_tokens(tok_res_id)
+            else:
+                settle_tokens(tok_res_id, pt + ct)
+
+            if (
+                result["status"] != "failed"
+                and pt > 0
+                and result["content_markdown"].strip()
+                and not is_draft_cancelled("project_report", draft_id)
+            ):
+                should_ref, reasons = needs_auto_refinement(
+                    result["content_markdown"], draft_data.writing_sample
+                )
+                if should_ref:
+                    ref_tok_id = ""
+                    try:
+                        ref_tok_id = reserve_tokens(user_id, 800, attempt_id=attempt_id)
+                        polished, r_pt, r_ct = await auto_refine_section_text(
+                            section_title=ch.title,
+                            content_markdown=result["content_markdown"],
+                            writing_sample=draft_data.writing_sample,
+                            provider=provider,
+                            reasons=reasons,
+                        )
+                        settle_tokens(ref_tok_id, int(r_pt) + int(r_ct))
+                        result["content_markdown"] = polished
+                        result["prompt_tokens"] = pt + int(r_pt)
+                        result["completion_tokens"] = ct + int(r_ct)
+                    except Exception:
+                        if ref_tok_id:
+                            release_tokens(ref_tok_id)
 
             with get_db() as conn:
                 upd = conn.execute(
@@ -244,21 +281,27 @@ async def _run_chapter_loop(
                     user_id=user_id,
                 )
             _recompute_draft_totals(draft_id)
-
-        final_status = (
-            "cancelled"
-            if cancelled
-            else "partial_failure"
-            if any_failed
-            else "completed"
-        )
+    except asyncio.CancelledError:
+        cancelled = True
         with get_db() as conn:
             conn.execute(
-                "UPDATE report_drafts SET status = ?, cancel_requested = 0, updated_at = ? WHERE id = ?",
-                (final_status, _now_iso(), draft_id),
+                "UPDATE report_chapters SET status = 'cancelled', updated_at = ? WHERE draft_id = ? AND status = 'generating'",
+                (_now_iso(), draft_id),
+            )
+    except Exception as exc:
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE report_chapters SET status = 'failed', error_message = ?, updated_at = ? WHERE draft_id = ? AND status = 'generating'",
+                (f"Worker error: {str(exc)[:240]}", _now_iso(), draft_id),
             )
     finally:
-        _ACTIVE_TASKS.pop(draft_id, None)
+        with get_db() as conn:
+            final_status = recompute_draft_status(
+                conn, "project_report", draft_id, cancelled=cancelled
+            )
+        _recompute_draft_totals(draft_id)
+        finish_ai_job(attempt_id, final_status)
+        unregister_active_task(draft_id)
 
 
 @router.get("/ai/status")
@@ -449,12 +492,18 @@ async def start_report_generation(
             status_code=status.HTTP_409_CONFLICT,
             detail="Draft revision changed before generation started. Reload and review before continuing.",
         )
-    if draft_id in _ACTIVE_TASKS and not _ACTIVE_TASKS[draft_id].done():
+    if has_active_task(draft_id) or is_draft_job_running("project_report", draft_id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Generation is already in progress for this draft.",
         )
+    provider = payload.provider if payload else None
+    try:
+        validate_provider_ready(provider)
+    except LLMError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     check_and_consume_generation_quota(user.id)
+    attempt_id = reserve_ai_job(user.id, "project_report", draft_id, "generate")
 
     overwrite = bool(payload.overwrite_existing) if payload else False
     for ch in current.chapters:
@@ -484,11 +533,16 @@ async def start_report_generation(
                 (draft_id,),
             )
 
-    provider = payload.provider if payload else None
     task = asyncio.create_task(
-        _run_chapter_loop(draft_id, user_id=user.id, provider=provider, only_failed=False)
+        _run_chapter_loop(
+            draft_id,
+            user_id=user.id,
+            provider=provider,
+            only_failed=False,
+            attempt_id=attempt_id,
+        )
     )
-    _ACTIVE_TASKS[draft_id] = task
+    register_active_task(draft_id, task)
     return _fetch_draft_response(draft_id, user.id)
 
 
@@ -512,10 +566,17 @@ async def retry_failed_chapters(
     payload: ReportGenerateRequest | None = None,
     user: AuthUser = Depends(get_current_user),
 ) -> ReportDraftResponse:
-    _fetch_draft_response(draft_id, user.id)
-    if draft_id in _ACTIVE_TASKS and not _ACTIVE_TASKS[draft_id].done():
+    current = _fetch_draft_response(draft_id, user.id)
+    if has_active_task(draft_id) or is_draft_job_running("project_report", draft_id):
         raise HTTPException(status_code=409, detail="Generation is already in progress.")
+    ensure_retryable_units(current.chapters, "include_in_report")
+    provider = payload.provider if payload else None
+    try:
+        validate_provider_ready(provider)
+    except LLMError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     check_and_consume_generation_quota(user.id)
+    attempt_id = reserve_ai_job(user.id, "project_report", draft_id, "retry")
 
     with get_db() as conn:
         conn.execute(
@@ -523,11 +584,16 @@ async def retry_failed_chapters(
             (_now_iso(), draft_id, user.id),
         )
 
-    provider = payload.provider if payload else None
     task = asyncio.create_task(
-        _run_chapter_loop(draft_id, user_id=user.id, provider=provider, only_failed=True)
+        _run_chapter_loop(
+            draft_id,
+            user_id=user.id,
+            provider=provider,
+            only_failed=True,
+            attempt_id=attempt_id,
+        )
     )
-    _ACTIVE_TASKS[draft_id] = task
+    register_active_task(draft_id, task)
     return _fetch_draft_response(draft_id, user.id)
 
 
@@ -542,10 +608,8 @@ async def regenerate_single_chapter(
     user: AuthUser = Depends(get_current_user),
 ) -> ReportDraftResponse:
     draft = _fetch_draft_response(draft_id, user.id)
-    check_and_consume_generation_quota(user.id)
-    ctx = load_project_context(draft.project_id, user.id)
-    all_ch_dicts = [c.model_dump() for c in draft.chapters]
-
+    if has_active_task(draft_id) or is_draft_job_running("project_report", draft_id):
+        raise HTTPException(status_code=409, detail="Generation is already in progress for this draft.")
     target = None
     chapter_num = 0
     for ch in draft.chapters:
@@ -556,54 +620,78 @@ async def regenerate_single_chapter(
             break
     if not target:
         raise HTTPException(status_code=404, detail="Chapter not found in draft.")
-    if target.content_markdown.strip():
-        save_section_version(
-            "project_report", draft_id, chapter_id, target.content_markdown, "Before regenerate", user_id=user.id
-        )
-
     provider = payload.provider if payload else None
-    result = await generate_single_chapter(
-        chapter=target.model_dump(),
-        chapter_num=max(1, chapter_num),
-        ctx=ctx,
-        all_chapters=all_ch_dicts,
-        tone=draft.tone,
-        target_pages=draft.target_pages,
-        content_length=draft.content_length,
-        writing_sample=draft.writing_sample,
-        provider=provider,
-    )
+    try:
+        validate_provider_ready(provider)
+    except LLMError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    check_and_consume_generation_quota(user.id)
+    attempt_id = reserve_ai_job(user.id, "project_report", draft_id, "regenerate")
+    try:
+        ctx = load_project_context(draft.project_id, user.id)
+        all_ch_dicts = [c.model_dump() for c in draft.chapters]
+        if target.content_markdown.strip():
+            save_section_version(
+                "project_report", draft_id, chapter_id, target.content_markdown, "Before regenerate", user_id=user.id
+            )
 
-    with get_db() as conn:
-        conn.execute(
-            """
-            UPDATE report_chapters
-            SET status = ?, content_markdown = ?, mermaid_diagram = ?,
-                placed_screenshots_json = ?, missing_flags_json = ?,
-                error_message = ?, prompt_tokens = ?, completion_tokens = ?,
-                updated_at = ?
-            WHERE id = ? AND draft_id = ?
-            """,
-            (
-                result["status"],
-                result["content_markdown"],
-                result["mermaid_diagram"],
-                json.dumps(result["placed_screenshots"]),
-                json.dumps(result["missing_flags"]),
-                result["error_message"],
-                result["prompt_tokens"],
-                result["completion_tokens"],
-                _now_iso(),
-                chapter_id,
-                draft_id,
-            ),
+        tok_res_id = reserve_tokens(user.id, 1800, attempt_id=attempt_id)
+        try:
+            result = await generate_single_chapter(
+                chapter=target.model_dump(),
+                chapter_num=max(1, chapter_num),
+                ctx=ctx,
+                all_chapters=all_ch_dicts,
+                tone=draft.tone,
+                target_pages=draft.target_pages,
+                content_length=draft.content_length,
+                writing_sample=draft.writing_sample,
+                provider=provider,
+            )
+        except Exception:
+            release_tokens(tok_res_id)
+            raise
+
+        pt = int(result.get("prompt_tokens", 0) or 0)
+        ct = int(result.get("completion_tokens", 0) or 0)
+        if result["status"] == "failed" and (pt + ct) == 0:
+            release_tokens(tok_res_id)
+        else:
+            settle_tokens(tok_res_id, pt + ct)
+
+        with get_db() as conn:
+            conn.execute(
+                """
+                UPDATE report_chapters
+                SET status = ?, content_markdown = ?, mermaid_diagram = ?,
+                    placed_screenshots_json = ?, missing_flags_json = ?,
+                    error_message = ?, prompt_tokens = ?, completion_tokens = ?,
+                    updated_at = ?
+                WHERE id = ? AND draft_id = ?
+                """,
+                (
+                    result["status"],
+                    result["content_markdown"],
+                    result["mermaid_diagram"],
+                    json.dumps(result["placed_screenshots"]),
+                    json.dumps(result["missing_flags"]),
+                    result["error_message"],
+                    result["prompt_tokens"],
+                    result["completion_tokens"],
+                    _now_iso(),
+                    chapter_id,
+                    draft_id,
+                ),
+            )
+            recompute_draft_status(conn, "project_report", draft_id)
+        _recompute_draft_totals(draft_id)
+        finish_ai_job(
+            attempt_id, "completed" if result["status"] == "completed" else "failed"
         )
-    _recompute_draft_totals(draft_id)
-    record_tokens_used(
-        user.id,
-        int(result["prompt_tokens"]) + int(result["completion_tokens"]),
-    )
-    return _fetch_draft_response(draft_id, user.id)
+        return _fetch_draft_response(draft_id, user.id)
+    except Exception:
+        finish_ai_job(attempt_id, "failed")
+        raise
 
 
 @router.patch(

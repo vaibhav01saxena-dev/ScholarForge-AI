@@ -126,6 +126,8 @@ def test_job03_manual_edit_protection_version_snapshots_and_revision_conflict(cl
             "completion_tokens": 10,
         }
 
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "gemini_api_key", "mock-key")
     monkeypatch.setattr("app.api.reports.generate_single_chapter", _fake_gen)
     gen_keep = client.post(
         f"/api/v1/reports/{did}/generate",

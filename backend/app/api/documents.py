@@ -6,7 +6,26 @@ from pydantic import BaseModel, Field
 
 from app.core.auth import AuthUser, get_current_user
 from app.db.database import get_db
-from app.services.usage_limits import check_and_consume_generation_quota, record_tokens_used
+from app.services.llm_service import (
+    LLMAuthError,
+    LLMConfigurationError,
+    LLMContentFilterError,
+    LLMError,
+    LLMRateLimitError,
+    LLMTimeoutError,
+    LLMTruncatedError,
+    validate_provider_ready,
+)
+from app.services.usage_limits import (
+    check_and_consume_generation_quota,
+    finish_ai_job,
+    is_draft_job_running,
+    record_tokens_used,
+    release_tokens,
+    reserve_ai_job,
+    reserve_tokens,
+    settle_tokens,
+)
 from app.schemas.models import (
     QualityCheckRequest,
     QualityCheckResponse,
@@ -151,6 +170,11 @@ def rename_saved_document(
     user: AuthUser = Depends(get_current_user),
 ) -> SavedDocumentSummary:
     table = "report_drafts" if workspace_type == "project_report" else "paper_drafts"
+    if is_draft_job_running(workspace_type, draft_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete a draft while an AI operation is in progress.",
+        )
     with get_db() as conn:
         row = conn.execute(
             f"SELECT id FROM {table} WHERE id = ? AND user_id = ?",
@@ -293,6 +317,11 @@ def delete_saved_document(
     user: AuthUser = Depends(get_current_user),
 ) -> None:
     table = "report_drafts" if workspace_type == "project_report" else "paper_drafts"
+    if is_draft_job_running(workspace_type, draft_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete a draft while an AI operation is in progress.",
+        )
     with get_db() as conn:
         row = conn.execute(
             f"SELECT id FROM {table} WHERE id = ? AND user_id = ?",
@@ -402,24 +431,44 @@ async def refine_text_endpoint(
     payload: RefineTextRequest,
     user: AuthUser = Depends(get_current_user),
 ) -> RefineTextResponse:
-    check_and_consume_generation_quota(user.id)
     try:
+        validate_provider_ready(payload.provider)
+    except LLMConfigurationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    check_and_consume_generation_quota(user.id)
+    attempt_id = reserve_ai_job(user.id, "shared", "", "refine_text")
+    res_id = ""
+    try:
+        res_id = reserve_tokens(user.id, 1500, attempt_id=attempt_id)
         res = await refine_selected_text(
             selected_text=payload.selected_text,
             action=payload.action,
             writing_sample=payload.writing_sample,
             provider=payload.provider,
         )
-        record_tokens_used(user.id, res.prompt_tokens + res.completion_tokens)
+        settle_tokens(res_id, res.prompt_tokens + res.completion_tokens)
+        finish_ai_job(attempt_id, "completed")
         return res
     except LLMConfigurationError as exc:
+        release_tokens(res_id)
+        finish_ai_job(attempt_id, "failed")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except LLMRateLimitError as exc:
+        release_tokens(res_id)
+        finish_ai_job(attempt_id, "failed")
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except LLMTimeoutError as exc:
+        settle_tokens(res_id, None, conservative_fallback=400)
+        finish_ai_job(attempt_id, "failed")
         raise HTTPException(status_code=504, detail=str(exc)) from exc
     except LLMError as exc:
+        release_tokens(res_id)
+        finish_ai_job(attempt_id, "failed")
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception:
+        release_tokens(res_id)
+        finish_ai_job(attempt_id, "failed")
+        raise
 
 
 @router.post("/quality-check", response_model=QualityCheckResponse)
@@ -443,10 +492,15 @@ async def refine_all_sections_endpoint(
     payload: RefineAllRequest,
     user: AuthUser = Depends(get_current_user),
 ) -> dict[str, object]:
-    """Deterministically diagnose and selectively refine completed sections across a whole document."""
-    check_and_consume_generation_quota(user.id)
+    """Deterministically diagnose and selectively refine included completed sections with per-call accounting."""
+    try:
+        validate_provider_ready(payload.provider)
+    except LLMConfigurationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     draft_tbl = "report_drafts" if workspace_type == "project_report" else "paper_drafts"
     sec_tbl = "report_chapters" if workspace_type == "project_report" else "paper_sections"
+    include_col = "include_in_report" if workspace_type == "project_report" else "include_in_paper"
     skip_keys = {
         "references",
         "table_of_contents",
@@ -467,72 +521,101 @@ async def refine_all_sections_endpoint(
             raise HTTPException(status_code=404, detail="Draft not found.")
         rows = conn.execute(
             f"SELECT id, section_key, title, content_markdown FROM {sec_tbl} "
-            "WHERE draft_id = ? AND status = 'completed' ORDER BY order_index ASC",
+            f"WHERE draft_id = ? AND {include_col} = 1 AND status = 'completed' ORDER BY order_index ASC",
             (draft_id,),
         ).fetchall()
 
+    check_and_consume_generation_quota(user.id)
+    attempt_id = reserve_ai_job(user.id, workspace_type, draft_id, "refine_all")
+
     refined_sections: list[str] = []
     skipped_sections: list[str] = []
+    failed_sections: list[dict[str, str]] = []
     reasons_by_section: dict[str, list[str]] = {}
     total_pt = 0
     total_ct = 0
 
-    for row in rows:
-        if row["section_key"] in skip_keys or not (row["content_markdown"] or "").strip():
-            skipped_sections.append(row["section_key"])
-            continue
-        should_ref, reasons = needs_auto_refinement(
-            row["content_markdown"], payload.writing_sample
-        )
-        if not payload.force and not should_ref:
-            skipped_sections.append(row["section_key"])
-            continue
-
-        reasons_by_section[row["section_key"]] = reasons or ["requested_polish"]
-        try:
-            polished, pt, ct = await auto_refine_section_text(
-                section_title=row["title"],
-                content_markdown=row["content_markdown"],
-                writing_sample=payload.writing_sample,
-                provider=payload.provider,
-                reasons=reasons or ["academic_polish"],
-            )
-            total_pt += pt
-            total_ct += ct
-            if polished != row["content_markdown"]:
-                save_section_version(
-                    workspace_type,
-                    draft_id,
-                    row["id"],
-                    row["content_markdown"],
-                    "Before document-wide refinement",
-                    user_id=user.id,
-                )
-                with get_db() as conn:
-                    conn.execute(
-                        f"UPDATE {sec_tbl} SET content_markdown = ?, updated_at = ? WHERE id = ?",
-                        (polished, _now_iso(), row["id"]),
-                    )
-                refined_sections.append(row["section_key"])
-            else:
+    try:
+        for row in rows:
+            if row["section_key"] in skip_keys or not (row["content_markdown"] or "").strip():
                 skipped_sections.append(row["section_key"])
-        except LLMConfigurationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except LLMRateLimitError as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-        except LLMTimeoutError as exc:
-            raise HTTPException(status_code=504, detail=str(exc)) from exc
-        except LLMError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+                continue
+            should_ref, reasons = needs_auto_refinement(
+                row["content_markdown"], payload.writing_sample
+            )
+            if not payload.force and not should_ref:
+                skipped_sections.append(row["section_key"])
+                continue
 
-    record_tokens_used(user.id, total_pt + total_ct)
-    return {
-        "draft_id": draft_id,
-        "refined_count": len(refined_sections),
-        "skipped_count": len(skipped_sections),
-        "refined_sections": refined_sections,
-        "skipped_sections": skipped_sections,
-        "reasons_by_section": reasons_by_section,
-        "prompt_tokens": total_pt,
-        "completion_tokens": total_ct,
-    }
+            reasons_by_section[row["section_key"]] = reasons or ["requested_polish"]
+            res_id = ""
+            try:
+                res_id = reserve_tokens(user.id, 1800, attempt_id=attempt_id)
+                polished, pt, ct = await auto_refine_section_text(
+                    section_title=row["title"],
+                    content_markdown=row["content_markdown"],
+                    writing_sample=payload.writing_sample,
+                    provider=payload.provider,
+                    reasons=reasons or ["academic_polish"],
+                )
+                settle_tokens(res_id, pt + ct, conservative_fallback=1800)
+                total_pt += pt
+                total_ct += ct
+                if polished != row["content_markdown"]:
+                    save_section_version(
+                        workspace_type,
+                        draft_id,
+                        row["id"],
+                        row["content_markdown"],
+                        "Before document-wide refinement",
+                        user_id=user.id,
+                    )
+                    with get_db() as conn:
+                        conn.execute(
+                            f"UPDATE {sec_tbl} SET content_markdown = ?, revision = revision + 1, updated_at = ? WHERE id = ?",
+                            (polished, _now_iso(), row["id"]),
+                        )
+                    refined_sections.append(row["section_key"])
+                else:
+                    skipped_sections.append(row["section_key"])
+            except HTTPException as exc:
+                failed_sections.append({"section_key": row["section_key"], "error": str(exc.detail)})
+                break
+            except (LLMConfigurationError, LLMAuthError, LLMRateLimitError) as exc:
+                release_tokens(res_id)
+                failed_sections.append({"section_key": row["section_key"], "error": str(exc)})
+                break
+            except LLMTimeoutError as exc:
+                settle_tokens(res_id, None, conservative_fallback=600)
+                failed_sections.append({"section_key": row["section_key"], "error": str(exc)})
+            except (LLMTruncatedError, LLMContentFilterError, LLMError) as exc:
+                release_tokens(res_id)
+                failed_sections.append({"section_key": row["section_key"], "error": str(exc)})
+            except Exception as exc:
+                release_tokens(res_id)
+                failed_sections.append({"section_key": row["section_key"], "error": f"Refinement error: {str(exc)[:200]}"})
+
+        batch_status = (
+            "partial_failure"
+            if failed_sections and refined_sections
+            else "failed"
+            if failed_sections
+            else "completed"
+        )
+        finish_ai_job(attempt_id, batch_status)
+        return {
+            "draft_id": draft_id,
+            "status": batch_status,
+            "refined_count": len(refined_sections),
+            "failed_count": len(failed_sections),
+            "skipped_count": len(skipped_sections),
+            "refined_sections": refined_sections,
+            "failed_sections": failed_sections,
+            "skipped_sections": skipped_sections,
+            "reasons_by_section": reasons_by_section,
+            "prompt_tokens": total_pt,
+            "completion_tokens": total_ct,
+        }
+    except Exception:
+        finish_ai_job(attempt_id, "failed")
+        raise

@@ -963,6 +963,9 @@ export interface RefineAllResponse {
   skipped_count: number;
   refined_sections: string[];
   skipped_sections: string[];
+  failed_count?: number;
+  failed_sections?: Array<{ section_key: string; error: string }>;
+  status?: string;
   prompt_tokens: number;
   completion_tokens: number;
 }

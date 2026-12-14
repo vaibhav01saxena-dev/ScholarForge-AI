@@ -231,18 +231,32 @@ function StudioInner() {
     if (!draftId || !activeSec) return;
     setRegenBusy(true);
     try {
+      let refreshedStatus: string | undefined;
+      let refreshedError: string | undefined;
       if (workspaceType === "project_report") {
         const updated = await regenerateReportChapter(draftId, activeSec.id);
         setReportDraft(updated);
         const refreshed = updated.chapters.find((c) => c.id === activeSec.id);
-        if (refreshed) setEditorText(refreshed.content_markdown);
+        if (refreshed) {
+          setEditorText(refreshed.content_markdown);
+          refreshedStatus = refreshed.status;
+          refreshedError = refreshed.error_message;
+        }
       } else {
         const updated = await regeneratePaperSection(draftId, activeSec.id);
         setPaperDraft(updated);
         const refreshed = updated.sections.find((s) => s.id === activeSec.id);
-        if (refreshed) setEditorText(refreshed.content_markdown);
+        if (refreshed) {
+          setEditorText(refreshed.content_markdown);
+          refreshedStatus = refreshed.status;
+          refreshedError = refreshed.error_message;
+        }
       }
-      showToast("Section regenerated");
+      if (refreshedStatus === "failed") {
+        showToast(refreshedError || "Section regeneration failed");
+      } else {
+        showToast("Section regenerated");
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Regeneration failed");
     } finally {
@@ -281,11 +295,17 @@ function StudioInner() {
         const cur = d.sections.find((s) => s.id === activeSecId);
         if (cur) setEditorText(cur.content_markdown);
       }
-      showToast(
-        res.refined_count > 0
-          ? `Refined ${res.refined_count} section(s) (${res.skipped_count} already clean)`
-          : "All sections passed quality checks; no extra LLM calls needed"
-      );
+      if ((res.failed_count ?? 0) > 0) {
+        showToast(
+          `Refined ${res.refined_count} section(s), ${res.failed_count} failed (${res.skipped_count} skipped)`
+        );
+      } else {
+        showToast(
+          res.refined_count > 0
+            ? `Refined ${res.refined_count} section(s) (${res.skipped_count} already clean)`
+            : "All sections passed quality checks; no extra LLM calls needed"
+        );
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "Document refinement failed");
     } finally {

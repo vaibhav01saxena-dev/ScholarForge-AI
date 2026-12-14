@@ -190,6 +190,8 @@ def test_paper_generation_separation_and_deterministic_results(
             total_tokens=120,
         )
 
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "gemini_api_key", "mock-key")
     monkeypatch.setattr("app.services.paper_generator.generate_text", _mock_llm)
     client.post(f"/api/v1/papers/{draft_id}/generate", json={"provider": "gemini"})
 

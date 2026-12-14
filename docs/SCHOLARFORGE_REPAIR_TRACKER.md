@@ -1,5 +1,9 @@
 # ScholarForge reliability repair tracker
 
+**R5 · 14 December 2026 · 16 open · 33 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
+
+Open by severity — 8 High, 8 Medium and 0 Low (plus `SEC-05` High mitigated). The [R5 verification report](../SCHOLARFORGE_R5_REPORT.md) records root causes, changed files, tests and limits for each G08 and G09 finding (`101` backend cases and `26` Chromium cases passing on Windows; no deployment or push). Note on `UI-05`: in-memory `UNSAVED_BRIEF_CACHE` preserves unsaved brief edits across step switches, but full browser refresh recovery remains an unimplemented residual gap tracked for future frontend persistence.
+
 **R4 · 14 December 2026 · 25 open · 24 verified locally · 1 mitigated (`SEC-05`) · 0 partial**
 
 Open by severity — 12 High, 13 Medium and 0 Low (plus `SEC-05` High mitigated). The [R4 verification report](../SCHOLARFORGE_R4_REPORT.md) records root causes, changed files, tests and limits for each G06 and G07 finding (`94` backend cases and `26` Chromium cases passing on Windows; no deployment or push).
@@ -106,7 +110,7 @@ Regression required records the original proposals. Evidence after repair links 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
 | UI-04 | High | New project retains the previous generation target | 268 | reproduced | Test New, switching to an empty project, slow and failed loads, rapid selection and late polls in both workflows. | Verified | [Synchronous draft reset, loadSeq guard, project_id match check](../SCHOLARFORGE_R4_REPORT.md#ui-04) · R4 |
-| UI-05 | High | Switching steps loses unsaved input | 282 | reproduced | Test step changes, refresh, failed save, section switch, browser back and logout with dirty content. | Verified | [User-scoped unsaved brief cache, Studio section switch & unload guards](../SCHOLARFORGE_R4_REPORT.md#ui-05) · R4 |
+| UI-05 | High | Switching steps loses unsaved input | 282 | reproduced | Test step changes, refresh, failed save, section switch, browser back and logout with dirty content. | Verified | [User-scoped unsaved brief cache, Studio section switch & unload guards](../SCHOLARFORGE_R4_REPORT.md#ui-05) · R4 (Note: in-memory `UNSAVED_BRIEF_CACHE` does not survive a full browser refresh; see R5 report) |
 | UI-06 | Medium | Generate ignores unsaved outline and research changes | 296 | code inspection | Compare prompt inputs and included IDs after edits, failed save, double click and conflicting revisions. | Verified | [Auto-save dirty outline before generate, abort on save failure, expected_revision](../SCHOLARFORGE_R4_REPORT.md#ui-06) · R4 |
 | UI-07 | High | Open cannot identify a saved document | 310 | reproduced | Open the oldest of multiple projects and duplicates, refresh, use back and handle a deleted target. | Verified | [Draft-specific Studio & Workspace URLs with URL-synced selection](../SCHOLARFORGE_R4_REPORT.md#ui-07) · R4 |
 | UI-08 | Low | Small screens clip primary actions | 324 | reproduced | Assert control bounding boxes at 320, 375, 390 and 768 pixels, zoomed text and pending states. | Verified | [Wrapping PageHeader actions & 320/375/390/768px Chromium bounds tests](../SCHOLARFORGE_R4_REPORT.md#ui-08) · R4 |
@@ -118,12 +122,12 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| JOB-01 | High | A failed worker can leave a permanent running job | 382 | reproduced | Inject non-JSON success, database interruptions and worker cancellation for both generators. Assert terminal state, released capacity and preserved sections. | Open | — |
-| JOB-02 | High | Retry declares untouched drafts complete | 396 | reproduced | Cover no failures, mixed failed and cancelled, all excluded, added chapter, manual completion and retry of a single unit. | Open | — |
-| JOB-04 | Medium | Duplicating a running draft creates an ownerless job | 424 | reproduced | Duplicate running, cancelled, failed and completed jobs. Assert no phantom job, and test simultaneous completion. | Open | — |
-| JOB-06 | Medium | Cancellation and shutdown are incomplete | 452 | code inspection | Cancel before, during and after the final provider call, retry cancelled work and simulate restart with retained and empty storage. | Open | — |
-| JOB-09 | Medium | Missing keys and failed regeneration are reported inconsistently | 494 | reproduced | Test missing selected key, only alternate configured, 429, provider timeout, partial success, recovery and quota deltas. | Open | — |
-| AI-08 | Medium | Truncated provider responses pass as complete | 622 | reproduced | Mock length stops, blocked content, invalid JSON, empty outputs, 429 with retry guidance, 503, prolonged timeouts and lost responses. | Open | — |
+| JOB-01 | High | A failed worker can leave a permanent running job | 382 | reproduced | Inject non-JSON success, database interruptions and worker cancellation for both generators. Assert terminal state, released capacity and preserved sections. | Verified | [Supervised worker outer try/except/finally, `ai_jobs` cleanup, preserved sections](../SCHOLARFORGE_R5_REPORT.md#job-01) · R5 |
+| JOB-02 | High | Retry declares untouched drafts complete | 396 | reproduced | Cover no failures, mixed failed and cancelled, all excluded, added chapter, manual completion and retry of a single unit. | Verified | [`recompute_draft_status` from persisted included units & pre-quota `ensure_retryable_units`](../SCHOLARFORGE_R5_REPORT.md#job-02) · R5 |
+| JOB-04 | Medium | Duplicating a running draft creates an ownerless job | 424 | reproduced | Duplicate running, cancelled, failed and completed jobs. Assert no phantom job, and test simultaneous completion. | Verified | [`reserve_ai_job` per-draft 409 lock, delete guards on `projects`/`documents`](../SCHOLARFORGE_R5_REPORT.md#job-04) · R5 |
+| JOB-06 | Medium | Cancellation and shutdown are incomplete | 452 | code inspection | Cancel before, during and after the final provider call, retry cancelled work and simulate restart with retained and empty storage. | Verified | [Pre-gen & pre-refine `is_draft_cancelled`, `drain_active_ai_tasks`, startup `ai_jobs`/`token_reservations` recovery](../SCHOLARFORGE_R5_REPORT.md#job-06) · R5 |
+| JOB-09 | Medium | Missing keys and failed regeneration are reported inconsistently | 494 | reproduced | Test missing selected key, only alternate configured, 429, provider timeout, partial success, recovery and quota deltas. | Verified | [Pre-quota `validate_provider_ready` & Studio status-aware regeneration feedback](../SCHOLARFORGE_R5_REPORT.md#job-09) · R5 |
+| AI-08 | Medium | Truncated provider responses pass as complete | 622 | reproduced | Mock length stops, blocked content, invalid JSON, empty outputs, 429 with retry guidance, 503, prolonged timeouts and lost responses. | Verified | [`LLMAuthError`, `LLMTruncatedError`, `LLMContentFilterError`, malformed JSON & 429 cooldowns](../SCHOLARFORGE_R5_REPORT.md#ai-08) · R5 |
 
 ## G09 · Budget reservation and concurrency
 
@@ -131,9 +135,9 @@ Regression required records the original proposals. Evidence after repair links 
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| JOB-07 | High | Token budgets are admission checks rather than spending limits | 466 | reproduced | Run parallel reports and papers near both limits, include refinement and review, absent usage, midnight rollover and retry reconciliation. | Open | — |
-| JOB-08 | High | Partial refinement writes are invisible to accounting | 480 | reproduced | Fail on the second call, retry without duplicating the first and verify versions, cost, exclusion and current text. | Open | — |
-| JOB-10 | Medium | Concurrent work is counted inconsistently | 508 | code inspection | Use barriers across start, regenerate, refine and validation, plus two processes on a disposable database. Assert both daily count and peak in-flight work. | Open | — |
+| JOB-07 | High | Token budgets are admission checks rather than spending limits | 466 | reproduced | Run parallel reports and papers near both limits, include refinement and review, absent usage, midnight rollover and retry reconciliation. | Verified | [Atomic `BEGIN IMMEDIATE` `reserve_tokens`/`settle_tokens`/`release_tokens` across all LLM paths](../SCHOLARFORGE_R5_REPORT.md#job-07) · R5 |
+| JOB-08 | High | Partial refinement writes are invisible to accounting | 480 | reproduced | Fail on the second call, retry without duplicating the first and verify versions, cost, exclusion and current text. | Verified | [Per-call settlement, included-only filter & structured `partial_failure` reporting](../SCHOLARFORGE_R5_REPORT.md#job-08) · R5 |
+| JOB-10 | Medium | Concurrent work is counted inconsistently | 508 | code inspection | Use barriers across start, regenerate, refine and validation, plus two processes on a disposable database. Assert both daily count and peak in-flight work. | Verified | [Unified `ai_jobs` table enforcing per-draft 409, per-user 429 & global 503 caps](../SCHOLARFORGE_R5_REPORT.md#job-10) · R5 |
 
 ## G10 · Source identity, evidence and validation
 

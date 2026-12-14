@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import dataclass
+import time
 from typing import Literal
 
 import httpx
@@ -7,6 +8,29 @@ import httpx
 from app.core.config import settings
 
 AIProvider = Literal["gemini", "openai"]
+
+_PROVIDER_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def reset_provider_cooldowns() -> None:
+    _PROVIDER_COOLDOWN_UNTIL.clear()
+
+
+def _check_cooldown(provider: str) -> None:
+    until = _PROVIDER_COOLDOWN_UNTIL.get(provider, 0.0)
+    now = time.monotonic()
+    if until > now:
+        wait_s = max(1, int(until - now))
+        raise LLMRateLimitError(
+            f"{provider.capitalize()} rate limit cooldown active. Retry in {wait_s}s."
+        )
+
+
+def _set_cooldown(provider: str, retry_after_header: str | None) -> None:
+    delay = 15.0
+    if retry_after_header and retry_after_header.strip().isdigit():
+        delay = max(1.0, min(120.0, float(retry_after_header.strip())))
+    _PROVIDER_COOLDOWN_UNTIL[provider] = time.monotonic() + delay
 
 
 class LLMError(Exception):
@@ -17,6 +41,10 @@ class LLMConfigurationError(LLMError):
     """Raised when no API key is configured for the selected provider."""
 
 
+class LLMAuthError(LLMError):
+    """Raised when the provider rejects credentials (HTTP 401/403)."""
+
+
 class LLMRateLimitError(LLMError):
     """Raised when the AI provider returns HTTP 429 rate limit."""
 
@@ -25,8 +53,16 @@ class LLMTimeoutError(LLMError):
     """Raised when the AI provider request times out."""
 
 
+class LLMTruncatedError(LLMError):
+    """Raised when the AI provider stops due to max output token length."""
+
+
+class LLMContentFilterError(LLMError):
+    """Raised when the AI provider blocks output due to safety/content filters."""
+
+
 class LLMProviderError(LLMError):
-    """Raised when the AI provider returns an unexpected error."""
+    """Raised when the AI provider returns an unexpected error or malformed payload."""
 
 
 @dataclass
@@ -37,6 +73,8 @@ class LLMResponse:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    finish_reason: str = "stop"
+    truncated: bool = False
 
 
 def get_ai_status() -> dict[str, object]:
@@ -68,6 +106,16 @@ def resolve_provider(requested: str | None = None) -> AIProvider:
     return choice  # type: ignore[return-value]
 
 
+def validate_provider_ready(requested: str | None = None) -> AIProvider:
+    """Validate selected provider and credential presence before charging quotas."""
+    chosen = resolve_provider(requested)
+    if chosen == "gemini" and not settings.gemini_api_key.strip():
+        raise LLMConfigurationError("GEMINI_API_KEY is not configured on the server.")
+    if chosen == "openai" and not settings.openai_api_key.strip():
+        raise LLMConfigurationError("OPENAI_API_KEY is not configured on the server.")
+    return chosen
+
+
 async def generate_text(
     *,
     system_prompt: str,
@@ -75,12 +123,18 @@ async def generate_text(
     provider: str | None = None,
     temperature: float = 0.4,
     max_tokens: int = 1800,
+    allow_truncated: bool = False,
 ) -> LLMResponse:
-    """Call Gemini or OpenAI REST APIs with timeout, rate-limit, and token tracking."""
-    chosen = resolve_provider(provider)
+    """Call Gemini or OpenAI REST APIs with timeout, rate-limit, finish-reason, and token tracking."""
+    chosen = validate_provider_ready(provider)
+    _check_cooldown(chosen)
     if chosen == "gemini":
-        return await _call_gemini(system_prompt, user_prompt, temperature, max_tokens)
-    return await _call_openai(system_prompt, user_prompt, temperature, max_tokens)
+        return await _call_gemini(
+            system_prompt, user_prompt, temperature, max_tokens, allow_truncated=allow_truncated
+        )
+    return await _call_openai(
+        system_prompt, user_prompt, temperature, max_tokens, allow_truncated=allow_truncated
+    )
 
 
 async def _call_gemini(
@@ -88,6 +142,8 @@ async def _call_gemini(
     user_prompt: str,
     temperature: float,
     max_tokens: int,
+    *,
+    allow_truncated: bool = False,
 ) -> LLMResponse:
     api_key = settings.gemini_api_key.strip()
     if not api_key:
@@ -95,7 +151,7 @@ async def _call_gemini(
             "GEMINI_API_KEY is not configured on the server."
         )
 
-    model = settings.gemini_model.strip() or "gemini-2.5-flash"
+    model = settings.gemini_model.strip() or "gemini-3.5-flash-lite"
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -120,8 +176,8 @@ async def _call_gemini(
                 await asyncio.sleep(1.5)
                 continue
             raise LLMTimeoutError("Gemini request timed out.") from exc
-        except httpx.HTTPError as exc:
-            raise LLMProviderError(f"Gemini network error: {exc}") from exc
+        except httpx.HTTPError:
+            raise LLMProviderError("Gemini network error while contacting upstream API.") from None
 
         if resp.status_code == 503 and attempt == 0:
             await asyncio.sleep(1.5)
@@ -129,17 +185,33 @@ async def _call_gemini(
         break
 
     assert resp is not None
+    if resp.status_code in (401, 403):
+        raise LLMAuthError("Gemini rejected the configured API key.")
     if resp.status_code == 429:
+        _set_cooldown("gemini", resp.headers.get("Retry-After"))
         raise LLMRateLimitError("Gemini rate limit exceeded (HTTP 429). Retry shortly.")
     if resp.status_code >= 400:
-        raise LLMProviderError(f"Gemini API error ({resp.status_code}): {resp.text[:240]}")
+        raise LLMProviderError(f"Gemini API error ({resp.status_code}).")
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise LLMProviderError("Gemini returned malformed JSON.") from exc
+    if not isinstance(data, dict):
+        raise LLMProviderError("Gemini returned an unexpected payload.")
+
     candidates = data.get("candidates") or []
-    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-    text = "".join(str(p.get("text", "")) for p in parts).strip()
+    cand = candidates[0] if candidates and isinstance(candidates[0], dict) else {}
+    finish_reason = str(cand.get("finishReason") or "STOP").upper()
+    if finish_reason in {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}:
+        raise LLMContentFilterError(f"Gemini blocked output ({finish_reason}).")
+    parts = ((cand.get("content") or {}).get("parts") or []) if cand else []
+    text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
     if not text:
         raise LLMProviderError("Gemini returned an empty response.")
+    truncated = finish_reason == "MAX_TOKENS"
+    if truncated and not allow_truncated:
+        raise LLMTruncatedError("Gemini response was truncated at the output token limit.")
 
     usage = data.get("usageMetadata") or {}
     prompt_tok = int(usage.get("promptTokenCount") or 0)
@@ -152,6 +224,8 @@ async def _call_gemini(
         prompt_tokens=prompt_tok,
         completion_tokens=comp_tok,
         total_tokens=total_tok,
+        finish_reason=finish_reason,
+        truncated=truncated,
     )
 
 
@@ -160,6 +234,8 @@ async def _call_openai(
     user_prompt: str,
     temperature: float,
     max_tokens: int,
+    *,
+    allow_truncated: bool = False,
 ) -> LLMResponse:
     api_key = settings.openai_api_key.strip()
     if not api_key:
@@ -188,19 +264,35 @@ async def _call_openai(
             )
     except httpx.TimeoutException as exc:
         raise LLMTimeoutError("OpenAI request timed out.") from exc
-    except httpx.HTTPError as exc:
-        raise LLMProviderError(f"OpenAI network error: {exc}") from exc
+    except httpx.HTTPError:
+        raise LLMProviderError("OpenAI network error while contacting upstream API.") from None
 
+    if resp.status_code in (401, 403):
+        raise LLMAuthError("OpenAI rejected the configured API key.")
     if resp.status_code == 429:
+        _set_cooldown("openai", resp.headers.get("Retry-After"))
         raise LLMRateLimitError("OpenAI rate limit exceeded (HTTP 429). Retry shortly.")
     if resp.status_code >= 400:
-        raise LLMProviderError(f"OpenAI API error ({resp.status_code}): {resp.text[:240]}")
+        raise LLMProviderError(f"OpenAI API error ({resp.status_code}).")
 
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise LLMProviderError("OpenAI returned malformed JSON.") from exc
+    if not isinstance(data, dict):
+        raise LLMProviderError("OpenAI returned an unexpected payload.")
+
     choices = data.get("choices") or []
-    text = str(((choices[0].get("message") or {}).get("content")) or "").strip() if choices else ""
+    choice0 = choices[0] if choices and isinstance(choices[0], dict) else {}
+    finish_reason = str(choice0.get("finish_reason") or "stop").lower()
+    if finish_reason == "content_filter":
+        raise LLMContentFilterError("OpenAI blocked output due to content filter.")
+    text = str(((choice0.get("message") or {}).get("content")) or "").strip() if choice0 else ""
     if not text:
         raise LLMProviderError("OpenAI returned an empty response.")
+    truncated = finish_reason == "length"
+    if truncated and not allow_truncated:
+        raise LLMTruncatedError("OpenAI response was truncated at the output token limit.")
 
     usage = data.get("usage") or {}
     prompt_tok = int(usage.get("prompt_tokens") or 0)
@@ -213,4 +305,6 @@ async def _call_openai(
         prompt_tokens=prompt_tok,
         completion_tokens=comp_tok,
         total_tokens=total_tok,
+        finish_reason=finish_reason,
+        truncated=truncated,
     )
