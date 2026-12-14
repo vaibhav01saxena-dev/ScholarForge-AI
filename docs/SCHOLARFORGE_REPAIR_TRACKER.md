@@ -1,5 +1,9 @@
 # ScholarForge reliability repair tracker
 
+**R1 · 14 December 2026 · 44 open · 6 verified and resolved locally · 0 partial**
+
+Open by severity — 19 High, 24 Medium and 1 Low. The [R1 verification report](../SCHOLARFORGE_R1_REPORT.md) records root causes, changed files, tests, results and limits for each G01 finding. Local commit `27557e9` passed 65 backend cases and 15 Chromium cases on Windows. No deployment or public reopening. The original audit columns and counts below are preserved.
+
 **R0 baseline · 14 December 2026 · 50 open · 0 verified · 0 resolved**
 
 Severity and titles are copied from `SCHOLARFORGE_INDEPENDENT_AUDIT.md` in local tag `scholarforge-r0-2026-12-14`. Audit lines refer to that snapshot. The evidence column describes the original observation. It is independent of repair status. The [R0 plan](../SCHOLARFORGE_R0_REPORT.md) defines group dependencies, the acceptance tests and release decisions.
@@ -20,20 +24,20 @@ No Critical findings were reported. Evidence consists of 27 reproduced outcomes,
 
 Each finding has one primary group. Other groups may supply required tests. Keep the original severity and ID unchanged. Record the repair commit, regression test identifier, environment, result and evidence location in the last column or link to a local test record. Never attach user uploads or secrets. Advance from Open to In progress, then Awaiting verification. Mark Verified only after independent reproduction, passing regression evidence and the group gate. Use Mitigated or Deferred with the residual risk when restrictions remain. Reopen on recurrence.
 
-The tests below are the original audit proposals. None is a newly executed repair test. The column headed Evidence after repair is intentionally empty at R0.
+Regression required records the original proposals. Evidence after repair links to executed checks. UI-03 was suspected at R0 and reproduced during R1.
 
 ## G01 · Session ownership and authentication bootstrap
 
-**R1** · Requires R0. The API and browser lack one authoritative session mode and owner.
+**R1** · Requires R0. The original API and browser lacked one authoritative session mode and owner. G01 passed locally at `27557e9`.
 
 | ID | Severity | Original finding | Audit line | Baseline evidence | Regression required | Status | Evidence after repair |
 | --- | --- | --- | ---: | --- | --- | --- | --- |
-| SEC-01 | High | Shared demo workspace exposes every reviewer's work | 126 | reproduced | Use two independent browsers. Assert separation across lists, files, versions, exports, updates, deletes and counters. | Open | — |
-| SEC-03 | Medium | Incompatible token verifiers share a configuration | 154 | reproduced | Cover demo, Supabase local and remote, mixed configuration rejection, expiry, wrong issuer, audience and key rotation. | Open | — |
-| SEC-07 | High | A missing deployment setting enables development identity | 210 | code inspection | Test missing environment, accidental non-loopback development, permitted local use and production even when a bypass flag is set. | Open | — |
-| UI-01 | High | Login misidentifies production and fails silently | 226 | reproduced | Test immediate, delayed, failed and recovered config, public entry via every route and keyboard navigation. | Open | — |
-| UI-02 | High | Invalid demo sessions trap returning users | 240 | reproduced | Test expired and malformed tokens, refresh, new tab, logout, denied storage, backend reset and no replay of POSTs. | Open | — |
-| UI-03 | Medium | Supabase restoration can race protected reads | 254 | Suspected race | Delay, reject and refresh a fake session and switch accounts while a response is pending. | Open | — |
+| SEC-01 | High | Shared demo workspace exposes every reviewer's work | 126 | reproduced | Use two independent browsers. Assert separation across lists, files, versions, exports, updates, deletes and counters. | Verified | [Two owners, API matrices, zero foreign file reads and global quota](../SCHOLARFORGE_R1_REPORT.md#sec-01) · `27557e9` |
+| SEC-03 | Medium | Incompatible token verifiers share a configuration | 154 | reproduced | Cover demo, Supabase local and remote, mixed configuration rejection, expiry, wrong issuer, audience and key rotation. | Verified | [Profile conflicts, claims, key rotation and remote verifier](../SCHOLARFORGE_R1_REPORT.md#sec-03) · `27557e9` |
+| SEC-07 | High | A missing deployment setting enables development identity | 210 | code inspection | Test missing environment, accidental non-loopback development, permitted local use and production even when a bypass flag is set. | Verified | [Defaults, pre-storage startup denial and loopback guard](../SCHOLARFORGE_R1_REPORT.md#sec-07) · `27557e9` |
+| UI-01 | High | Login misidentifies production and fails silently | 226 | reproduced | Test immediate, delayed, failed and recovered config, public entry via every route and keyboard navigation. | Verified | [Delayed config, failed lookup, retry, keyboard and deep links](../SCHOLARFORGE_R1_REPORT.md#ui-01) · `27557e9` |
+| UI-02 | High | Invalid demo sessions trap returning users | 240 | reproduced | Test expired and malformed tokens, refresh, new tab, logout, denied storage, backend reset and no replay of POSTs. | Verified | [Expiry, reset, logout, denied storage and no mutation replay](../SCHOLARFORGE_R1_REPORT.md#ui-02) · `27557e9` |
+| UI-03 | Medium | Supabase restoration can race protected reads | 254 | Suspected race | Delay, reject and refresh a fake session and switch accounts while a response is pending. | Verified | [Reproduced race, held SDK refresh, account switch and stale 401](../SCHOLARFORGE_R1_REPORT.md#ui-03) · `27557e9` |
 
 ## G02 · Admission and trusted request identity
 
