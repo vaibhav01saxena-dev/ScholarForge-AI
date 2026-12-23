@@ -316,6 +316,9 @@ def test_demo_token_accounting_and_global_limit(demo, monkeypatch):
 
 
 def test_hosted_guest_sessions_isolated_without_passcode(demo, monkeypatch):
+    from app.api.auth_usage import _DEMO_ATTEMPTS, _GUEST_DAILY
+    _DEMO_ATTEMPTS.clear()
+    _GUEST_DAILY.clear()
     monkeypatch.setattr(settings, "hosted_demo_mode", True)
     monkeypatch.setattr(settings, "demo_access_code", "")
     with TestClient(app) as client:
@@ -337,3 +340,44 @@ def test_hosted_guest_sessions_isolated_without_passcode(demo, monkeypatch):
         }).json()["id"]
         assert client.get(f"/api/v1/projects/{proj}", headers=h1).status_code == 200
         assert client.get(f"/api/v1/projects/{proj}", headers=h2).status_code == 404
+
+
+def test_hosted_guest_trusted_proxy_and_daily_cap(demo, monkeypatch):
+    from app.api.auth_usage import _DEMO_ATTEMPTS, _GUEST_DAILY
+    from app.core.rate_limit import Window, trusted_networks
+
+    _DEMO_ATTEMPTS.clear()
+    _GUEST_DAILY.clear()
+    trusted_networks.cache_clear()
+    monkeypatch.setattr(settings, "hosted_demo_mode", True)
+    monkeypatch.setattr(settings, "demo_access_code", "")
+    monkeypatch.setattr(settings, "trusted_proxy_cidrs", "127.0.0.1/32,10.0.0.0/8")
+    monkeypatch.setattr("app.api.auth_usage._GUEST_DAILY", Window(2, 100, 128, seconds=86400))
+
+    with TestClient(app, client=("127.0.0.1", 5000)) as client:
+        # Attacker spoofs left-most XFF hop while proxy appends real IP 198.51.100.1
+        spoof1 = {"X-Forwarded-For": "203.0.113.1, 198.51.100.1"}
+        spoof2 = {"X-Forwarded-For": "203.0.113.2, 198.51.100.1"}
+        spoof3 = {"X-Forwarded-For": "203.0.113.3, 198.51.100.1"}
+        r1 = client.post("/api/v1/auth/demo-session", headers=spoof1, json={})
+        r2 = client.post("/api/v1/auth/demo-session", headers=spoof2, json={})
+        assert r1.status_code == 200 and r2.status_code == 200
+        blocked = client.post("/api/v1/auth/demo-session", headers=spoof3, json={})
+        assert blocked.status_code == 429 and int(blocked.headers["retry-after"]) > 0
+
+        # Resuming an existing valid session bypasses new-session daily cap
+        resumed = client.post(
+            "/api/v1/auth/demo-session",
+            headers=spoof3,
+            json={"resume_token": r1.json()["resume_token"]},
+        )
+        assert resumed.status_code == 200
+
+        # A distinct legitimate visitor IP is unaffected
+        other = client.post(
+            "/api/v1/auth/demo-session",
+            headers={"X-Forwarded-For": "198.51.100.2, 10.222.0.5"},
+            json={},
+        )
+        assert other.status_code == 200
+    trusted_networks.cache_clear()

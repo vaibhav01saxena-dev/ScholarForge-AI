@@ -16,13 +16,21 @@ services:
         value: "true"
       - key: ALLOW_WEBSITE_CAPTURE
         value: "false"
+      - key: ENFORCE_INVITE_ALLOWLIST
+        value: "false"
+      - key: TRUSTED_PROXY_CIDRS
+        value: "127.0.0.1/32,10.0.0.0/8"
+      - key: DAILY_GENERATION_LIMIT
+        value: "8"
+      - key: DAILY_TOKEN_BUDGET
+        value: "30000"
+      - key: GLOBAL_DAILY_TOKEN_BUDGET
+        value: "250000"
       - key: AI_PROVIDER
         value: gemini
       - key: GEMINI_MODEL
         value: gemini-3.5-flash-lite
       - key: CORS_ORIGINS
-        sync: false
-      - key: DEMO_ACCESS_CODE
         sync: false
       - key: DEMO_JWT_SECRET
         sync: false

@@ -1,5 +1,7 @@
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parents[2]
@@ -23,7 +25,7 @@ class Settings(BaseSettings):
     app_env: str = "production"
     dev_auth_bypass: bool = False
     api_port: int = 8002
-    build_revision: str = ""
+    build_revision: str = Field(default_factory=lambda: os.getenv("RENDER_GIT_COMMIT", "")[:12])
     serve_static_dir: str = ""
     hosted_demo_mode: bool = False
     trusted_proxy_cidrs: str = ""

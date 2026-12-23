@@ -28,11 +28,13 @@ async def lifespan(_: FastAPI):
         await drain_active_ai_tasks(timeout_s=5.0)
 
 
+_is_prod = settings.app_env.strip().lower() == "production"
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
-    docs_url="/docs",
-    redoc_url="/redoc",
+    docs_url=None if _is_prod else "/docs",
+    redoc_url=None if _is_prod else "/redoc",
+    openapi_url=None if _is_prod else "/openapi.json",
     lifespan=lifespan,
 )
 
@@ -42,7 +44,7 @@ app.add_middleware(
     allow_origins=settings.cors_origin_list,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
     expose_headers=[
         "Retry-After",
         "X-Request-ID",

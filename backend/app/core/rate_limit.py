@@ -91,6 +91,7 @@ class Window:
 
 
 demo_attempts = Window(10, 300, 256)
+guest_session_daily = Window(10, 300, 512, seconds=86400)
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):

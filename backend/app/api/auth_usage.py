@@ -8,7 +8,11 @@ import jwt
 from pydantic import BaseModel, Field
 
 from app.core.auth import AuthUser, DEMO_AUDIENCE, DEMO_ISSUER, auth_mode_for, get_current_user
-from app.core.rate_limit import demo_attempts as _DEMO_ATTEMPTS  # shared test reset handle
+from app.core.rate_limit import (
+    client_identity,
+    demo_attempts as _DEMO_ATTEMPTS,  # shared test reset handle
+    guest_session_daily as _GUEST_DAILY,
+)
 from app.db.database import get_db
 from app.core.config import settings
 from app.services.usage_limits import (
@@ -58,6 +62,14 @@ def create_demo_session(payload: DemoSessionRequest, request: Request) -> dict[s
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Invalid demo access passcode.",
+            )
+    elif not payload.resume_token:
+        wait = _GUEST_DAILY.take(client_identity(request))
+        if wait:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Daily guest session limit reached for this network. Try again later.",
+                headers={"Retry-After": str(wait)},
             )
     now = int(time.time())
     # The tab must prove possession AND supply the passcode to resume.
