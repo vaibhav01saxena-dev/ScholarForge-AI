@@ -135,7 +135,7 @@ export function ExportStepPanel({
             ) : (
               <FileDown className="h-4 w-4" />
             )}
-            Download PDF
+            {preflight && !preflight.structurally_complete ? "Download Draft PDF" : "Download PDF"}
           </Button>
           <Button
             type="button"
@@ -149,7 +149,7 @@ export function ExportStepPanel({
             ) : (
               <FileDown className="h-4 w-4" />
             )}
-            Download Editable DOCX
+            {preflight && !preflight.structurally_complete ? "Download Draft DOCX" : "Download Editable DOCX"}
           </Button>
           <Button
             type="button"
@@ -163,7 +163,7 @@ export function ExportStepPanel({
             ) : (
               <FileDown className="h-4 w-4" />
             )}
-            Download LaTeX Source (.zip)
+            {preflight && !preflight.structurally_complete ? "Download Draft LaTeX (.zip)" : "Download LaTeX Source (.zip)"}
           </Button>
         </div>
       </div>

@@ -32,6 +32,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
+import { platformInfo } from "@/lib/connection";
 
 interface ProjectAnalyzersPanelProps {
   workspaceType: WorkspaceType;
@@ -65,6 +66,9 @@ export function ProjectAnalyzersPanel({
 
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = React.useState(false);
+  const [reloadTick, setReloadTick] = React.useState(0);
+  const captureDisabled = platformInfo()?.website_capture_enabled === false;
 
   React.useEffect(() => {
     if (!projectId) {
@@ -79,9 +83,11 @@ export function ProjectAnalyzersPanel({
         if (!active) return;
         setScreenshots(shotList);
         setRepos(repoList);
+        setLoadFailed(false);
       })
       .catch((err) => {
         if (!active) return;
+        setLoadFailed(true);
         setErrorMsg(
           err instanceof Error ? err.message : "Failed to load project evidence."
         );
@@ -90,7 +96,7 @@ export function ProjectAnalyzersPanel({
     return () => {
       active = false;
     };
-  }, [workspaceType, projectId]);
+  }, [workspaceType, projectId, reloadTick]);
 
   if (!projectId) {
     return (
@@ -331,7 +337,8 @@ export function ProjectAnalyzersPanel({
               <Button
                 type="button"
                 size="sm"
-                disabled={capturing || !siteUrl.trim()}
+                disabled={captureDisabled || capturing || !siteUrl.trim()}
+                title={captureDisabled ? "Automated website capture is disabled on this server profile" : undefined}
                 onClick={handleCaptureSite}
                 className="gap-1.5"
               >
@@ -366,9 +373,22 @@ export function ProjectAnalyzersPanel({
             </div>
           </div>
 
+          {captureDisabled ? (
+            <p className="text-xs text-muted-foreground">
+              Automated website capture is disabled on this server profile. Use <strong>Manual Upload</strong> to attach screenshots.
+            </p>
+          ) : null}
+
           <Separator />
 
-          {screenshots.length === 0 ? (
+          {loadFailed ? (
+            <div role="alert" className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span>Unable to load screenshots.</span>
+              <Button type="button" variant="outline" size="sm" onClick={() => { setLoadFailed(false); setReloadTick((n) => n + 1); }}>
+                Retry
+              </Button>
+            </div>
+          ) : screenshots.length === 0 ? (
             <p className="text-xs text-muted-foreground">
               No screenshots linked to this project yet.
             </p>

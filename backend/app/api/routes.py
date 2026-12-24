@@ -59,6 +59,7 @@ def get_platform_status() -> dict[str, object]:
         "revision": revision if re.fullmatch(r"[0-9a-fA-F]{7,64}", revision) else None,
         "auth_mode": mode,
         "persistence_mode": "ephemeral_hosted" if settings.hosted_demo_mode else "persistent_local",
+        "website_capture_enabled": settings.allow_website_capture,
         "storage": {"database": "sqlite", "ready": True},
         "modules": {k: {"status": "ready", "ai_enabled": configured}
                     for k in ("project_report", "research_paper")},

@@ -150,19 +150,31 @@ export default function ResearchPaperPage() {
     const seq = ++loadSeqRef.current;
     let active = true;
     const loader = requestedDraftId
-      ? getPaperDraft(requestedDraftId).catch(() => getLatestPaperDraft(activeProjectId))
+      ? getPaperDraft(requestedDraftId)
       : getLatestPaperDraft(activeProjectId);
     loader
       .then((d) => {
         if (!active || seq !== loadSeqRef.current) return;
         if (d && d.project_id !== activeProjectId) {
           syncDraftState(null);
+          if (requestedDraftId) {
+            setErrorMsg("The requested draft does not belong to the selected project.");
+          }
           return;
         }
         syncDraftState(d);
       })
       .catch((err) => {
         if (!active || seq !== loadSeqRef.current) return;
+        if (requestedDraftId) {
+          syncDraftState(null);
+          setErrorMsg(
+            err instanceof Error
+              ? `Requested draft unavailable: ${err.message}`
+              : "The requested draft is unavailable or was deleted."
+          );
+          return;
+        }
         setErrorMsg(err instanceof Error ? err.message : "Unable to load research paper draft.");
       });
     return () => {
@@ -203,12 +215,19 @@ export default function ResearchPaperPage() {
         }
       } catch (err) {
         if (!cancelled) {
+          const isPermanent =
+            typeof err === "object" &&
+            err !== null &&
+            "transient" in err &&
+            (err as { transient?: boolean }).transient === false;
           setErrorMsg(
             err instanceof Error
               ? err.message
               : "Lost connection while checking generation progress."
           );
-          timerId = window.setTimeout(poll, 4000);
+          if (!isPermanent) {
+            timerId = window.setTimeout(poll, 4000);
+          }
         }
       }
     };
@@ -478,23 +497,27 @@ export default function ResearchPaperPage() {
   const anyAiConfigured = Boolean(
     aiStatus?.gemini.configured || aiStatus?.openai.configured
   );
-  const hasGenerated = Boolean(
+  const showMissingAiBanner = aiStatus !== null && !anyAiConfigured;
+  const hasAnyOutput = Boolean(
     draft?.sections.some((s) => s.status === "completed")
   );
+  const hasGenerated = draft?.status === "completed";
   const workflowSteps = [
     { id: "details", label: "Research Brief", completed: Boolean(activeProjectId && hasTitle) },
     { id: "citations", label: "Citations & Refs", completed: hasRefs, optional: true },
     { id: "evidence", label: "Supporting Evidence", completed: Boolean(activeProjectId), optional: true },
     { id: "manuscript", label: "Outline & Generate", completed: hasGenerated },
-    { id: "export", label: "Review & Export", completed: hasGenerated },
+    { id: "export", label: hasAnyOutput && !hasGenerated ? "Review & Export (Draft)" : "Review & Export", completed: hasGenerated },
   ];
   const nextHint = !activeProjectId
     ? "Save your research brief"
     : !draft
       ? "Generate an automatic manuscript outline"
-      : !hasGenerated
+      : !hasAnyOutput
         ? "Click Generate Paper to draft sections with AI"
-        : "Review in Document Review Studio or export PDF, DOCX, or LaTeX";
+        : !hasGenerated
+          ? "Generation incomplete — retry failed sections or export as draft"
+          : "Review in Document Review Studio or export PDF, DOCX, or LaTeX";
 
   return (
     <div className="space-y-6">
@@ -578,7 +601,7 @@ export default function ResearchPaperPage() {
         }
       />
 
-      {!anyAiConfigured ? (
+      {showMissingAiBanner ? (
         <div className="rounded-md border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground">
           AI drafting keys are not configured on the server yet. Crossref/OpenAlex
           citation search, deterministic bibliographies, manual writing, and export

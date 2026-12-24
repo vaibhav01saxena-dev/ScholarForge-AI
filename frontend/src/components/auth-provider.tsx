@@ -9,7 +9,7 @@ import {
   claimInvite, createDemoSession, getAuthConfig, logoutDemo, validateInviteCode, verifySession,
   type AuthConfigResponse,
 } from "@/lib/api";
-import { connect, disconnect, serviceState, serviceText, subscribeService, waitForService } from "@/lib/connection";
+import { connect, disconnect, platformInfo, serviceState, serviceText, subscribeService, waitForService } from "@/lib/connection";
 import { LoginPanel } from "./login-panel";
 import { clearUnsavedBriefCache } from "./shared/project-brief-panel";
 
@@ -122,15 +122,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (epoch !== version.current) return;
       if (resumeToken && error instanceof AuthError && error.status === 401) {
         saveDemo(null);
-        credentials = await createDemoSession("");
-      } else {
-        throw error;
+        lock("demo", "Your previous temporary guest workspace expired or was reset. Start a new guest session to continue.", true);
+        return;
       }
+      throw error;
     }
     if (epoch !== version.current) return;
     setMemoryOnly(!saveDemo(credentials));
     await accept(epoch, "demo", credentials.access_token, true);
-  }, [accept]);
+  }, [accept, lock]);
 
   React.useEffect(() => {
     connect(true);
@@ -330,11 +330,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   return (
     <AuthContext.Provider value={{ ...state, signIn, signUp, signOut, retry }}>
       {!ready && <LoginPanel />}
-      {ready && state.mode === "demo" && (memoryOnly || state.guestAccess) && (
+      {ready && (memoryOnly || platformInfo()?.persistence_mode === "ephemeral_hosted") && (
         <p role="alert" className="relative z-[1] text-center text-xs p-2 border-b border-[var(--border)] bg-[var(--surface-2)] text-dim">
           {memoryOnly
             ? "Browser storage is blocked. Refreshing or closing this tab will end access to your work."
-            : "Public guest workspace: isolated temporary storage. Export your documents before leaving."}
+            : "Temporary hosted storage: uploaded files and drafts reset on server restart or redeploy. Export your documents before leaving."}
         </p>
       )}
       {/* Preserve the current edit buffer behind the lock only for this owner.

@@ -65,8 +65,18 @@ async function request<T>(path: string, init: RequestInit, ms: number,
         });
         if (response.status === 401) checkAccess(access, 401);
         if (!response.ok) {
+          let detail: string | undefined;
+          const ct = response.headers.get("content-type") || "";
+          if (ct.includes("application/json")) {
+            try {
+              const body = await response.clone().json();
+              if (body && typeof body.detail === "string") detail = body.detail;
+            } catch {
+              // ignore malformed error body
+            }
+          }
           throw new ApiError("http", response.status, retryAfter(response.headers.get("Retry-After")),
-            write && (response.status >= 500 || response.status === 408));
+            write && (response.status >= 500 || response.status === 408), detail);
         }
         return decode(response);
       }, write);

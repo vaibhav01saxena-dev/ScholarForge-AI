@@ -19,12 +19,15 @@ export const serviceText: Record<ServiceState, string> = {
 
 export class ApiError extends Error {
   constructor(public kind: "network" | "timeout" | "cancelled" | "invalid" | "http" | "unavailable",
-              public status = 0, public wait = 0, uncertain = false) {
-    super(uncertain ? "We couldn’t confirm this action. Check the saved result before trying again."
+              public status = 0, public wait = 0, uncertain = false, detail?: string) {
+    super(detail && detail.trim() ? detail.trim().slice(0, 300)
+      : uncertain ? "We couldn’t confirm this action. Check the saved result before trying again."
       : kind === "cancelled" ? "Request cancelled."
       : kind === "invalid" ? "The service returned incomplete data. Try again."
       : kind === "timeout" ? "The request took too long. Try again."
-      : status === 429 ? (wait ? "Too many requests. Try again in " + Math.ceil(wait / 1000) + " seconds."
+      : status === 429 ? (wait ? (wait >= 60_000
+                                    ? "Request limit reached. Try again in " + Math.ceil(wait / 60_000) + " minutes."
+                                    : "Too many requests. Try again in " + Math.ceil(wait / 1000) + " seconds.")
                                 : "Request limit reached. Please try again later.")
       : status === 403 ? "You don’t have permission for this action."
       : status === 401 ? "Please sign in again."
@@ -37,7 +40,8 @@ export class ApiError extends Error {
   }
   get transient() {
     return this.kind === "network" || this.kind === "timeout" || this.kind === "unavailable"
-      || [408, 500, 502, 503, 504].includes(this.status) || (this.status === 429 && this.wait > 0);
+      || [408, 500, 502, 503, 504].includes(this.status)
+      || (this.status === 429 && this.wait > 0 && this.wait <= 60_000);
   }
 }
 
@@ -80,7 +84,18 @@ export async function timed<T>(ms: number, parent: AbortSignal | null | undefine
   }
 }
 
+export interface PlatformInfo {
+  platform: string;
+  ready: boolean;
+  version?: string;
+  revision?: string | null;
+  auth_mode?: string;
+  persistence_mode?: "ephemeral_hosted" | "persistent_local" | "persistent_cloud";
+  website_capture_enabled?: boolean;
+}
+
 let state: ServiceState = "connecting";
+let info: PlatformInfo | null = null;
 let controller: AbortController | null = null;
 let retryAt = 0;
 const listeners = new Set<() => void>();
@@ -89,6 +104,7 @@ export function subscribeService(listener: () => void) {
   return () => { listeners.delete(listener); };
 }
 export const serviceState = () => state;
+export const platformInfo = () => info;
 function publish(next: ServiceState) {
   state = next;
   listeners.forEach(listener => listener());
@@ -122,6 +138,7 @@ async function probe(signal: AbortSignal, initial: boolean) {
         if (!res.headers.get("content-type")?.includes("application/json")) throw new ApiError("network");
         const value = await res.json();
         if (value?.platform !== "ScholarForge AI" || value.ready !== true) throw new ApiError("invalid");
+        info = value as PlatformInfo;
       });
       if (!signal.aborted && retryAt <= Date.now()) {
         publish("ready");
@@ -162,7 +179,9 @@ export function disconnect() {
 }
 
 export function interrupt(error: ApiError) {
-  if (error.status === 429 && error.wait) retryAt = Math.max(retryAt, Date.now() + error.wait);
+  if (error.status === 429 && error.wait > 0 && error.wait <= 60_000) {
+    retryAt = Math.max(retryAt, Date.now() + error.wait);
+  }
   if (state === "ready" && (error.kind === "network" || error.kind === "timeout"
       || [502, 503, 504].includes(error.status) || retryAt > Date.now())) connect();
 }

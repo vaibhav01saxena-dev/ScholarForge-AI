@@ -28,19 +28,26 @@ const TITLES: Record<string, { crumb: string; title: string }> = {
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  const normalizedPath = pathname.replace(/\/+$/, "") || "/";
   const svc = React.useSyncExternalStore(subscribeService, serviceState, () => "connecting" as const);
+  const prevPathRef = React.useRef<string>(normalizedPath);
 
   React.useEffect(() => {
-    return () => {
+    if (prevPathRef.current !== normalizedPath) {
       cancelPageReads();
-    };
-  }, [pathname]);
+      prevPathRef.current = normalizedPath;
+    }
+    const routeMeta = TITLES[normalizedPath] ?? { crumb: "Studio", title: "ScholarForge" };
+    if (typeof document !== "undefined") {
+      document.title = `${routeMeta.title} — ScholarForge AI`;
+    }
+  }, [normalizedPath]);
 
-  if (pathname === "/login") {
+  if (normalizedPath === "/login") {
     return <div className="relative z-[1] min-h-screen">{children}</div>;
   }
 
-  const meta = TITLES[pathname] ?? { crumb: "Studio", title: "ScholarForge" };
+  const meta = TITLES[normalizedPath] ?? { crumb: "Studio", title: "ScholarForge" };
 
   return (
     <div className="relative z-[1] flex min-h-screen flex-col">

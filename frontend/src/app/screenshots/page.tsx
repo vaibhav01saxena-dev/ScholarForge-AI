@@ -29,6 +29,7 @@ import {
   uploadManualScreenshot,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { platformInfo } from "@/lib/connection";
 
 export default function ScreenshotsPage() {
   const [screenshots, setScreenshots] = React.useState<ScreenshotRecord[]>([]);
@@ -52,6 +53,7 @@ export default function ScreenshotsPage() {
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
   const [statusMsg, setStatusMsg] = React.useState<string | null>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const captureDisabled = platformInfo()?.website_capture_enabled === false;
 
   const selectShot = React.useCallback((shot: ScreenshotRecord | null) => {
     if (shot) {
@@ -245,6 +247,7 @@ export default function ScreenshotsPage() {
             <Input
               id="lib-capture-url"
               value={captureUrl}
+              disabled={captureDisabled}
               onChange={(e) => setCaptureUrl(e.target.value)}
               placeholder="https://example.com"
             />
@@ -256,6 +259,7 @@ export default function ScreenshotsPage() {
             <Input
               id="lib-capture-paths"
               value={capturePaths}
+              disabled={captureDisabled}
               onChange={(e) => setCapturePaths(e.target.value)}
               placeholder="/docs, /pricing"
             />
@@ -264,7 +268,8 @@ export default function ScreenshotsPage() {
             <Button
               type="button"
               size="sm"
-              disabled={capturing || !captureUrl.trim()}
+              disabled={captureDisabled || capturing || !captureUrl.trim()}
+              title={captureDisabled ? "Automated website capture is disabled on this server profile" : undefined}
               onClick={handleCapture}
               className="w-full gap-1.5"
             >
@@ -278,6 +283,11 @@ export default function ScreenshotsPage() {
           </div>
         </div>
 
+        {captureDisabled ? (
+          <p className="text-xs text-muted-foreground">
+            Automated website capture is disabled on this server profile for security and memory limits. Use <strong>Upload Figure</strong> above to attach screenshots manually.
+          </p>
+        ) : (
         <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
           <input
             type="checkbox"
@@ -290,6 +300,7 @@ export default function ScreenshotsPage() {
             website.
           </span>
         </label>
+        )}
       </section>
 
       {errorMsg ? (
