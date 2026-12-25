@@ -59,6 +59,14 @@ class Settings(BaseSettings):
     heavy_task_wait_seconds: float = 2.0
     heavy_operation_timeout_seconds: float = 60.0
 
+    # Persistent cloud database & S3-compatible object storage (Neon Free)
+    database_url: str = ""
+    object_storage_endpoint_url: str = ""
+    object_storage_bucket: str = ""
+    object_storage_region: str = "us-east-1"
+    object_storage_access_key_id: str = ""
+    object_storage_secret_access_key: str = ""
+
     # Supabase Auth & future storage/DB
     supabase_url: str = ""
     supabase_service_role_key: str = ""
@@ -116,6 +124,19 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def use_postgres(self) -> bool:
+        return self.database_url.strip().startswith(("postgresql://", "postgres://"))
+
+    @property
+    def use_object_storage(self) -> bool:
+        return bool(
+            self.object_storage_endpoint_url.strip()
+            and self.object_storage_bucket.strip()
+            and self.object_storage_access_key_id.strip()
+            and self.object_storage_secret_access_key.strip()
+        )
 
     @property
     def db_path(self) -> Path:

@@ -20,6 +20,7 @@ from app.schemas.models import (
     UpdateTemplateStructureRequest,
     WorkspaceScope,
 )
+from app.services.object_storage import delete_file as obj_delete, ensure_local_file as obj_ensure, put_file as obj_put
 from app.services.pdf_analyzer import (
     analyze_pdf,
     compute_sha256,
@@ -99,6 +100,7 @@ async def upload_reference_pdf(
     dest_path = settings.uploads_dir / "references" / stored_name
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     dest_path.write_bytes(raw_bytes)
+    obj_put(dest_path, "application/pdf")
 
     try:
         async with acquire_heavy_slot(user.id, "PDF analysis"):
@@ -189,7 +191,7 @@ def preview_reference_pdf(
         raise HTTPException(status_code=404, detail="Reference document not found.")
 
     file_path = Path(row["file_path"])
-    if not file_path.exists():
+    if not obj_ensure(file_path):
         raise HTTPException(status_code=404, detail="Stored PDF file is missing on disk.")
 
     return FileResponse(
@@ -254,4 +256,6 @@ def delete_reference(
             (ref_id, user.id),
         )
 
-    Path(row["file_path"]).unlink(missing_ok=True)
+    fp = Path(row["file_path"])
+    fp.unlink(missing_ok=True)
+    obj_delete(fp)

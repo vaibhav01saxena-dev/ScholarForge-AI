@@ -20,6 +20,22 @@ def ensure_storage_dirs(data_dir: Path | None = None) -> None:
 
 
 def init_db(db_path: Path | None = None) -> None:
+    if settings.use_postgres and db_path is None:
+        from app.db.pg_compat import POSTGRES_SCHEMA_STATEMENTS, PgConnection
+
+        conn = PgConnection(settings.database_url.strip())
+        try:
+            for stmt in POSTGRES_SCHEMA_STATEMENTS:
+                conn.execute(stmt)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        recover_interrupted_generations(None)
+        return
+
     target = db_path or settings.db_path
     target.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(target) as conn:
@@ -438,6 +454,20 @@ def recover_interrupted_generations(db_path: Path | None = None) -> dict[str, in
 
 @contextmanager
 def get_db(db_path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    if settings.use_postgres and db_path is None:
+        from app.db.pg_compat import PgConnection
+
+        pg_conn = PgConnection(settings.database_url.strip())
+        try:
+            yield pg_conn  # type: ignore[misc]
+            pg_conn.commit()
+        except Exception:
+            pg_conn.rollback()
+            raise
+        finally:
+            pg_conn.close()
+        return
+
     target = db_path or settings.db_path
     conn = sqlite3.connect(target)
     conn.row_factory = sqlite3.Row

@@ -18,6 +18,7 @@ from app.schemas.models import (
     ScreenshotUpdateRequest,
     WorkspaceScope,
 )
+from app.services.object_storage import delete_file as obj_delete, ensure_local_file as obj_ensure, put_file as obj_put
 from app.services.pdf_analyzer import sanitize_filename
 from app.services.screenshot_agent import (
     capture_website_pages,
@@ -252,6 +253,7 @@ async def upload_manual_screenshot(
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = dest_dir / stored_name
     dest_path.write_bytes(normalized_bytes)
+    obj_put(dest_path, mime_type)
 
     now = _now_iso()
     final_title = title.strip() or Path(original_name).stem
@@ -308,7 +310,7 @@ def preview_screenshot_file(
     if not row:
         raise HTTPException(status_code=404, detail="Screenshot not found.")
     file_path = Path(row["file_path"])
-    if not file_path.exists():
+    if not obj_ensure(file_path):
         raise HTTPException(status_code=404, detail="Screenshot file missing on disk.")
 
     return FileResponse(
@@ -374,4 +376,6 @@ def delete_screenshot(
             (shot_id, user.id),
         )
 
-    Path(row["file_path"]).unlink(missing_ok=True)
+    fp = Path(row["file_path"])
+    fp.unlink(missing_ok=True)
+    obj_delete(fp)

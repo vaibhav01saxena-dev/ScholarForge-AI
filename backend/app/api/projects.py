@@ -21,6 +21,7 @@ from app.schemas.models import (
     SupportingDocResponse,
     WorkspaceType,
 )
+from app.services.object_storage import put_file as obj_put
 from app.services.pdf_analyzer import sanitize_filename
 
 router = APIRouter(prefix="/projects", tags=["projects"])
@@ -347,6 +348,7 @@ async def upload_supporting_doc(
     project_dir.mkdir(parents=True, exist_ok=True)
     dest_path = project_dir / stored_name
     dest_path.write_bytes(raw_bytes)
+    obj_put(dest_path, file.content_type or "application/octet-stream")
 
     now = _now_iso()
     mime_type = file.content_type or "application/octet-stream"

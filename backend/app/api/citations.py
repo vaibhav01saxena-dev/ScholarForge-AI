@@ -10,6 +10,7 @@ from app.core.auth import AuthUser, get_current_user
 from app.core.config import settings
 from app.core.resources import read_upload_bounded
 from app.db.database import ensure_storage_dirs, get_db
+from app.services.object_storage import put_file as obj_put
 from app.services.pdf_analyzer import sanitize_filename, validate_pdf_bytes
 from app.services.security import clean_untrusted_text
 from app.services.usage_limits import check_and_consume_upload_quota, check_storage_quota
@@ -267,6 +268,7 @@ async def upload_citation_pdf(
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = dest_dir / f"{citation_id}_{original_name}"
     dest_path.write_bytes(raw_bytes)
+    obj_put(dest_path, "application/pdf")
 
     import pymupdf
 

@@ -466,8 +466,8 @@ def claim_membership(user_id: str, email: str, code: str) -> None:
         changed = conn.execute("""
             UPDATE invite_codes SET uses_count = uses_count + 1
             WHERE code = ? AND active = 1 AND uses_count < max_uses
-              AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
-        """, (code,))
+              AND (expires_at IS NULL OR expires_at > ?)
+        """, (code, datetime.now(timezone.utc).isoformat()))
         if changed.rowcount != 1:
             raise HTTPException(403, "Invitation unavailable.")
         conn.execute("""

@@ -22,6 +22,7 @@ from playwright.async_api import async_playwright
 
 from app.db.database import get_db
 from app.schemas.models import ExportPreflightResponse, WorkspaceType
+from app.services.object_storage import ensure_local_file as obj_ensure
 from app.services.research_citations import format_bibliography_entry
 
 SCRIPT_TAG_RE = re.compile(
@@ -1101,7 +1102,7 @@ async def build_export_bundle(
             placed = json.loads(s_dict.get("placed_screenshots_json") or "[]")
             for fig in placed:
                 shot = shots_by_id.get(fig["id"])
-                if shot and Path(shot["file_path"]).exists():
+                if shot and obj_ensure(Path(shot["file_path"])):
                     raw_img = Path(shot["file_path"]).read_bytes()
                     ext = Path(shot["file_path"]).suffix.lower() or ".png"
                     norm_img = await _normalize_image_for_export(raw_img, ext)
@@ -1118,7 +1119,7 @@ async def build_export_bundle(
                     )
         elif workspace_type == "research_paper" and s_dict.get("section_key") == paper_shot_target_key:
             for sid_key, shot in list(shots_by_id.items())[:5]:
-                if Path(shot["file_path"]).exists():
+                if obj_ensure(Path(shot["file_path"])):
                     raw_img = Path(shot["file_path"]).read_bytes()
                     ext = Path(shot["file_path"]).suffix.lower() or ".png"
                     norm_img = await _normalize_image_for_export(raw_img, ext)
