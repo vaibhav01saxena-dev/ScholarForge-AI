@@ -3,7 +3,7 @@
 import * as React from "react";
 import { useAuth } from "@/components/auth-provider";
 import { Kicker } from "@/components/ui";
-import { serviceState, serviceText, subscribeService } from "@/lib/connection";
+import { platformInfo, serviceState, serviceText, subscribeService } from "@/lib/connection";
 
 export function LoginPanel() {
   const { mode: profile, guestAccess, status, message, retry, signIn, signUp, signOut, user } = useAuth();
@@ -16,6 +16,7 @@ export function LoginPanel() {
   const [msg, setMsg] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
   const demo = profile === "demo";
+  const persistentCloud = platformInfo()?.persistence_mode === "persistent_cloud";
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,7 +50,9 @@ export function LoginPanel() {
           <p className="mt-1.5 text-xs text-dim" role="status">
             {status === "loading" ? (svc !== "ready" ? serviceText[svc] : "Connecting to ScholarForge… This may take a minute.")
               : status === "offline" ? (svc !== "ready" ? serviceText[svc] : (message || "Can’t connect to the sign-in service. Check your connection and try again."))
-              : message || (demo ? "Use sample data only. This temporary workspace can reset at any time."
+              : message || (demo ? (persistentCloud
+                  ? "Isolated guest workspace with persistent cloud storage for projects and uploads."
+                  : "Use sample data only. This temporary workspace can reset at any time.")
                 : "Access your academic manuscripts, citations, and exports.")}
           </p>
         </div>
@@ -58,7 +61,9 @@ export function LoginPanel() {
         ) : status === "loading" ? null : demo && guestAccess ? (
           <div className="space-y-3">
             <p className="text-xs text-dim">
-              This public demonstration uses an isolated temporary guest workspace. Download your exported documents before leaving.
+              {persistentCloud
+                ? "This public demonstration uses an isolated guest workspace backed by persistent cloud storage."
+                : "This public demonstration uses an isolated temporary guest workspace. Download your exported documents before leaving."}
             </p>
             {err && <p role="alert" className="text-xs" style={{ color: "var(--warn)" }}>{err}</p>}
             <button type="button" disabled={busy} className="btn btn-primary w-full" onClick={() => {
