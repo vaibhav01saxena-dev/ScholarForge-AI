@@ -34,7 +34,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   React.useEffect(() => {
     if (prevPathRef.current !== normalizedPath) {
-      cancelPageReads();
+      cancelPageReads(normalizedPath);
       prevPathRef.current = normalizedPath;
     }
     const routeMeta = TITLES[normalizedPath] ?? { crumb: "Studio", title: "ScholarForge" };

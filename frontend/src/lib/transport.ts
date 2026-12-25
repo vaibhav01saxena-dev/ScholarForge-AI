@@ -1,11 +1,29 @@
 import { AuthError, checkAccess, requireAccess } from "./auth-session";
 import { API_BASE_URL, ApiError, interrupt, pause, retryAfter, serviceState, timed, waitForService } from "./connection";
 
-let page = new AbortController();
+const routeControllers = new Map<string, AbortController>();
 
-export function cancelPageReads() {
-  page.abort();
-  page = new AbortController();
+function normalizeRoute(path: string) {
+  return path.replace(/\/+$/, "") || "/";
+}
+
+function getRouteSignal(routeKey: string): AbortSignal {
+  let ctrl = routeControllers.get(routeKey);
+  if (!ctrl || ctrl.signal.aborted) {
+    ctrl = new AbortController();
+    routeControllers.set(routeKey, ctrl);
+  }
+  return ctrl.signal;
+}
+
+export function cancelPageReads(keepRoute?: string) {
+  const keep = keepRoute ? normalizeRoute(keepRoute) : undefined;
+  for (const [key, ctrl] of routeControllers.entries()) {
+    if (key !== keep) {
+      ctrl.abort();
+      routeControllers.delete(key);
+    }
+  }
 }
 
 function assertPayload(path: string, data: unknown) {
@@ -49,7 +67,9 @@ async function request<T>(path: string, init: RequestInit, ms: number,
                           decode: (response: Response) => Promise<T>, retry: boolean) {
   const access = requireAccess();
   const write = (init.method ?? "GET") !== "GET";
-  const signal = AbortSignal.any([...(init.signal ? [init.signal] : []), page.signal]);
+  const routeKey = typeof window !== "undefined" ? normalizeRoute(window.location.pathname) : "/";
+  const routeSignal = getRouteSignal(routeKey);
+  const signal = AbortSignal.any([...(init.signal ? [init.signal] : []), routeSignal]);
   if (write && serviceState() !== "ready") throw new ApiError("unavailable");
   for (let attempt = 0; ; attempt++) {
     await waitForService(signal);
@@ -120,7 +140,8 @@ export function uploadWithProgress<T>(path: string, body: FormData, progress?: (
     xhr.open("POST", API_BASE_URL + path);
     xhr.timeout = 120000;
     if (access.token) xhr.setRequestHeader("Authorization", "Bearer " + access.token);
-    const signal = page.signal;
+    const routeKey = typeof window !== "undefined" ? normalizeRoute(window.location.pathname) : "/";
+    const signal = getRouteSignal(routeKey);
     const cancel = () => xhr.abort();
     signal.addEventListener("abort", cancel, { once: true });
     xhr.onloadend = () => signal.removeEventListener("abort", cancel);
